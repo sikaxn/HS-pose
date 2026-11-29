@@ -50,6 +50,10 @@ class ViscaOverIpClient:
     def zoom_stop(self) -> None:
         self.zoom(speed=0, direction="stop")
 
+    def zoom_wide(self) -> None:
+        """Move to the full-wide optical zoom position."""
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x47, 0, 0, 0, 0, 0xFF]))
+
     def focus_far(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x04, 0x08, 0x02, 0xFF]))
 
@@ -61,6 +65,21 @@ class ViscaOverIpClient:
 
     def autofocus_on(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x04, 0x38, 0x02, 0xFF]))
+
+    def autofocus_off(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x38, 0x03, 0xFF]))
+
+    def iris_open(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x0B, 0x02, 0xFF]))
+
+    def iris_close(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x0B, 0x03, 0xFF]))
+
+    def exposure_manual(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x39, 0x03, 0xFF]))
+
+    def exposure_auto(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x39, 0x00, 0xFF]))
 
     def home(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x06, 0x04, 0xFF]))
@@ -81,6 +100,18 @@ class ViscaOverIpClient:
                 return "Auto"
             if payload[2] == 0x03:
                 return "Manual"
+        return None
+
+    def inquiry_exposure_mode(self) -> str | None:
+        payload = self._send_inquiry(bytes([0x81, 0x09, 0x04, 0x39, 0xFF]))
+        if len(payload) == 4 and payload[:2] == bytes([0x90, 0x50]) and payload[-1] == 0xFF:
+            return {
+                0x00: "Full Auto",
+                0x03: "Manual",
+                0x0A: "Shutter Priority",
+                0x0B: "Iris Priority",
+                0x0D: "Bright",
+            }.get(payload[2])
         return None
 
     def inquiry_zoom_position(self) -> int | None:
@@ -119,7 +150,7 @@ class ViscaOverIpClient:
         header = bytes(
             [
                 0x01,
-                0x00,
+                0x10 if expect_response else 0x00,
                 (payload_len >> 8) & 0xFF,
                 payload_len & 0xFF,
                 (self._sequence >> 24) & 0xFF,
