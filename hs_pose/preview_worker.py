@@ -34,10 +34,18 @@ class PreviewWorker(threading.Thread):
         self._stopped = threading.Event()
         self._max_size = max_size
         self.frame_buffer = LatestFrameBuffer()
+        self.analysis_frame_buffer = LatestFrameBuffer()
+        self._analysis_enabled = False
         self.published_frames = 0
 
     def stop(self) -> None:
         self._stopped.set()
+        self.analysis_frame_buffer.clear()
+
+    def set_analysis_enabled(self, enabled: bool) -> None:
+        self._analysis_enabled = bool(enabled)
+        if not enabled:
+            self.analysis_frame_buffer.clear()
 
     def set_max_size(self, width: int, height: int) -> None:
         # A tuple assignment is atomic under the GIL; the decoder reads one
@@ -55,6 +63,7 @@ class PreviewWorker(threading.Thread):
         try:
             while not self._stopped.is_set():
                 self.frame_buffer.clear()
+                self.analysis_frame_buffer.clear()
                 capture = None
                 try:
                     self.signals.status_changed.emit(self.token, "Connecting to video…")
@@ -89,6 +98,8 @@ class PreviewWorker(threading.Thread):
                                 (max(1, round(width * scale)), max(1, round(height * scale))),
                                 interpolation=cv2.INTER_AREA,
                             )
+                        if self._analysis_enabled:
+                            self.analysis_frame_buffer.put(frame.copy(), now)
                         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                         height, width, channels = rgb.shape
                         image = QtGui.QImage(

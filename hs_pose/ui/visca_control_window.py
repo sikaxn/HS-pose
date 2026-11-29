@@ -17,7 +17,13 @@ from hs_pose.multi_visca import (
     Camera, ControllerProfile, JoystickMapping, Motion, PROFILE_PATH, ViscaRouter,
     button_down, farmstick_mapping, load_profile, motion_from_joystick, save_profile,
 )
+from hs_pose.command_dispatcher import CameraCommandDispatcher
+from hs_pose.companion_integration import CompanionMonitor
+from hs_pose.http_api import HttpApiServer
+from hs_pose.multi_camera_tracking import PoseModel, TrackingCoordinator
 from hs_pose.preview_worker import PreviewWorker
+from hs_pose.ui.api_settings_dialog import ApiSettingsDialog
+from hs_pose.ui.companion_settings_dialog import CompanionSettingsDialog
 from hs_pose.ui.controller_map_dialog import ControllerMapDialog
 
 
@@ -29,6 +35,7 @@ class PreviewWidget(QtWidgets.QWidget):
 
     size_changed = QtCore.pyqtSignal(int, int)
     clicked = QtCore.pyqtSignal()
+    clicked_at = QtCore.pyqtSignal(float, float)
 
     def __init__(self) -> None:
         super().__init__()
@@ -36,6 +43,24 @@ class PreviewWidget(QtWidgets.QWidget):
         self._image = QtGui.QImage()
         self._message = "Select a camera to preview"
         self._moving = False
+        self._candidates: list[dict] = []
+        self._selected_target_id: int | None = None
+        self._tracked_target_id: int | None = None
+        self._tracking_status = ""
+        self._tally_flags: list[str] = []
+
+    def set_tracking(self, state: dict | None) -> None:
+        state = state or {}
+        self._candidates = state.get("candidates", [])
+        self._selected_target_id = state.get("selected_candidate_id")
+        self._tracked_target_id = state.get("target_id")
+        self._tracking_status = state.get("status", "")
+        self.update()
+
+    def set_tally(self, flags: list[str]) -> None:
+        if flags != self._tally_flags:
+            self._tally_flags = flags
+            self.update()
 
     def set_moving(self, moving: bool) -> None:
         if self._moving != moving:
@@ -59,6 +84,12 @@ class PreviewWidget(QtWidgets.QWidget):
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         if event.button() == QtCore.Qt.LeftButton:
             self.clicked.emit()
+            rect = self._image_rect()
+            if not rect.isNull() and rect.contains(event.pos()):
+                self.clicked_at.emit(
+                    (event.x() - rect.x()) / rect.width(),
+                    (event.y() - rect.y()) / rect.height(),
+                )
             event.accept()
             return
         super().mousePressEvent(event)
@@ -71,15 +102,63 @@ class PreviewWidget(QtWidgets.QWidget):
             painter.drawText(self.rect().adjusted(18, 18, -18, -18),
                              QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, self._message)
             self._paint_motion_badge(painter)
+            self._paint_tally(painter)
             return
+        target = self._image_rect()
+        painter.drawImage(target, self._image)
+        self._paint_targets(painter, target)
+        self._paint_motion_badge(painter)
+        self._paint_tally(painter)
+
+    def _image_rect(self) -> QtCore.QRect:
+        if self._image.isNull():
+            return QtCore.QRect()
         size = self._image.size().scaled(self.size(), QtCore.Qt.KeepAspectRatio)
-        target = QtCore.QRect(
+        return QtCore.QRect(
             (self.width() - size.width()) // 2,
             (self.height() - size.height()) // 2,
             size.width(), size.height(),
         )
-        painter.drawImage(target, self._image)
-        self._paint_motion_badge(painter)
+
+    def _paint_targets(self, painter: QtGui.QPainter, rect: QtCore.QRect) -> None:
+        for candidate in self._candidates:
+            x1, y1, x2, y2 = candidate["bbox"]
+            target = QtCore.QRectF(
+                rect.x() + x1 * rect.width(), rect.y() + y1 * rect.height(),
+                (x2 - x1) * rect.width(), (y2 - y1) * rect.height(),
+            )
+            target_id = candidate["id"]
+            color = "#47dd75" if target_id == self._tracked_target_id else (
+                "#ffd05a" if target_id == self._selected_target_id else "#7dd7f7"
+            )
+            painter.setPen(QtGui.QPen(QtGui.QColor(color), 3 if target_id in (
+                self._tracked_target_id, self._selected_target_id
+            ) else 2))
+            painter.setBrush(QtCore.Qt.NoBrush)
+            painter.drawRect(target)
+            painter.fillRect(QtCore.QRectF(target.left(), target.top(), 66, 22), QtGui.QColor(color))
+            painter.setPen(QtGui.QColor("#15202b"))
+            painter.drawText(QtCore.QRectF(target.left() + 4, target.top(), 60, 22),
+                             QtCore.Qt.AlignVCenter, f"Person {target_id}")
+
+    def _paint_tally(self, painter: QtGui.QPainter) -> None:
+        if not self._tally_flags and self._tracking_status not in ("tracking", "target lost"):
+            return
+        labels = self._tally_flags[:]
+        if self._tracking_status == "tracking":
+            labels.append("TRACKING")
+        elif self._tracking_status == "target lost":
+            labels.append("TARGET LOST")
+        x = self.width() - 10
+        for label in reversed(labels):
+            width = 92 if len(label) > 4 else 52
+            x -= width
+            color = "#9f2727" if label == "PGM" else (
+                "#286645" if label in ("PVW", "TRACKING") else "#6b5220"
+            )
+            painter.fillRect(x, 10, width - 4, 25, QtGui.QColor(color))
+            painter.setPen(QtGui.QColor("white"))
+            painter.drawText(QtCore.QRect(x, 10, width - 4, 25), QtCore.Qt.AlignCenter, label)
 
     def _paint_motion_badge(self, painter: QtGui.QPainter) -> None:
         if not self._moving:
@@ -96,6 +175,7 @@ class CameraPreviewTile(QtWidgets.QFrame):
     stop_requested = QtCore.pyqtSignal(str)
     reconnect_requested = QtCore.pyqtSignal(str)
     size_changed = QtCore.pyqtSignal(str, int, int)
+    target_clicked = QtCore.pyqtSignal(str, float, float)
 
     def __init__(self, slot: int) -> None:
         super().__init__()
@@ -138,9 +218,12 @@ class CameraPreviewTile(QtWidgets.QFrame):
         self.status_label = QtWidgets.QLabel()
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
+        self.tracking_label = QtWidgets.QLabel("AI off")
+        layout.addWidget(self.tracking_label)
 
         self.title_button.clicked.connect(self._emit_selected)
         self.preview_widget.clicked.connect(self._emit_selected)
+        self.preview_widget.clicked_at.connect(self._emit_target_clicked)
         self.preview_widget.size_changed.connect(self._emit_size_changed)
         self.reconnect_button.clicked.connect(self._emit_reconnect)
         self.stop_motion_button.clicked.connect(self._emit_stop)
@@ -166,6 +249,8 @@ class CameraPreviewTile(QtWidgets.QFrame):
             self.set_af_mode(None)
             self.set_exposure_mode(None)
             self.preview_widget.set_moving(False)
+            self.preview_widget.set_tracking(None)
+            self.preview_widget.set_tally([])
 
     def set_af_mode(self, mode: str | None) -> None:
         if mode == "Auto":
@@ -231,6 +316,10 @@ class CameraPreviewTile(QtWidgets.QFrame):
     def _emit_size_changed(self, width: int, height: int) -> None:
         if self.camera_id:
             self.size_changed.emit(self.camera_id, width, height)
+
+    def _emit_target_clicked(self, x: float, y: float) -> None:
+        if self.camera_id:
+            self.target_clicked.emit(self.camera_id, x, y)
 
 
 class CameraDialog(QtWidgets.QDialog):
@@ -306,16 +395,27 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         joystick: JoystickInput | None = None,
         router: ViscaRouter | None = None,
         preview_factory: Callable[[str, int], PreviewWorker] | None = None,
+        status_client_factory: Callable[[Camera], object] | None = None,
+        tracking_model_factory: Callable[[], object] = PoseModel,
     ) -> None:
         super().__init__()
         self.setWindowTitle("VISCA Camera Control")
         self.resize(1280, 900)
         self.profile_path = profile_path
         self.profile: ControllerProfile = load_profile(profile_path)
-        self.router = router or ViscaRouter()
+        self.router = router if isinstance(router, CameraCommandDispatcher) else CameraCommandDispatcher(router)
         self.router.set_cameras(self.profile.cameras)
+        self.router.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
+        self.tracking = TrackingCoordinator(self.router, model_factory=tracking_model_factory)
+        self.tracking.configure_cameras([camera.id for camera in self.profile.cameras])
+        self.tracking.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
+        self.companion_monitor = CompanionMonitor(self.profile.companion)
+        self._remote_selection_sync = False
+        self._last_control_epoch = self.router.control_epoch
+        self._api_server: HttpApiServer | None = None
         self.joystick = joystick or JoystickInput()
         self._preview_factory = preview_factory or PreviewWorker
+        self._status_client_factory = status_client_factory
         self._preview_workers: dict[int, PreviewWorker] = {}
         self._preview_token = 0
         self._preview_tokens_by_camera: dict[str, int] = {}
@@ -348,7 +448,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._load_mapping()
         self._connect_signals()
         self._apply_view_preferences()
-        self._refresh_camera_list(self.profile.selected_camera_id)
+        self._remote_selection_sync = True
+        try:
+            self._refresh_camera_list(self.profile.selected_camera_id)
+        finally:
+            self._remote_selection_sync = False
         self._refresh_devices()
 
         self.poll_timer = QtCore.QTimer(self)
@@ -364,15 +468,18 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.motion_timer = QtCore.QTimer(self)
         self.motion_timer.timeout.connect(self._refresh_motion_state)
         self.motion_timer.start(100)
+        self.companion_monitor.start()
+        self._start_api()
 
     def _build_ui(self) -> None:
         toolbar = self.addToolBar("View")
         toolbar.setObjectName("viewToolbar")
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
-        self.sidebar_action = toolbar.addAction("Sidebar")
-        self.controls_action = toolbar.addAction("Buttons")
-        self.empty_cameras_action = toolbar.addAction("Empty slots")
+        view_menu = QtWidgets.QMenu(self)
+        self.sidebar_action = view_menu.addAction("Show sidebar")
+        self.controls_action = view_menu.addAction("Show buttons")
+        self.empty_cameras_action = view_menu.addAction("Show empty slots")
         for action, checked in (
             (self.sidebar_action, self.profile.show_sidebar),
             (self.controls_action, self.profile.show_controls),
@@ -380,16 +487,40 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         ):
             action.setCheckable(True)
             action.setChecked(checked)
+        view_button = QtWidgets.QToolButton()
+        view_button.setText("View")
+        view_button.setMenu(view_menu)
+        view_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        toolbar.addWidget(view_button)
         toolbar.addSeparator()
         self.map_controller_action = toolbar.addAction("Map controller")
         self.map_controller_action.setToolTip("Open the controller mapping window")
+        self.authority_action = toolbar.addAction("Keypad")
+        self.authority_action.setToolTip("Stop software motion and give the external PTZ keypad control")
+        self.authority_action.setCheckable(True)
+        self.api_settings_action = toolbar.addAction("HTTP API")
+        self.api_settings_action.setToolTip("Configure local or LAN control for Companion and other software")
+        self.ai_action = toolbar.addAction("AI tracking")
+        self.ai_action.setCheckable(True)
+        self.ai_action.setToolTip("Load the pose model and detect people in live previews")
+        self.companion_action = toolbar.addAction("Companion")
+        self.companion_action.setToolTip("Configure production tally and switcher button routing")
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
         toolbar.addWidget(spacer)
         self.active_camera_label = QtWidgets.QLabel("No camera selected")
         self.active_camera_label.setContentsMargins(8, 0, 8, 0)
         self.active_camera_label.setMaximumWidth(280)
-        toolbar.addWidget(self.active_camera_label)
+        self.statusBar().addPermanentWidget(self.active_camera_label)
+        self.api_status_label = QtWidgets.QLabel("API off")
+        self.api_status_label.setContentsMargins(8, 0, 0, 0)
+        self.statusBar().addPermanentWidget(self.api_status_label)
+        self.ai_status_label = QtWidgets.QLabel("AI off")
+        self.ai_status_label.setContentsMargins(8, 0, 0, 0)
+        self.statusBar().addPermanentWidget(self.ai_status_label)
+        self.companion_status_label = QtWidgets.QLabel("Companion off")
+        self.companion_status_label.setContentsMargins(8, 0, 0, 0)
+        self.statusBar().addPermanentWidget(self.companion_status_label)
 
         central = QtWidgets.QWidget()
         self.setCentralWidget(central)
@@ -517,6 +648,17 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         manual_layout.addLayout(speed_row)
         right.addWidget(manual_group)
 
+        tracking_group = QtWidgets.QGroupBox("AI person tracking")
+        tracking_layout = QtWidgets.QHBoxLayout(tracking_group)
+        self.previous_target_button = QtWidgets.QPushButton("Previous person")
+        self.next_target_button = QtWidgets.QPushButton("Next person")
+        self.confirm_target_button = QtWidgets.QPushButton("Track selected")
+        self.release_target_button = QtWidgets.QPushButton("Release tracking")
+        for button in (self.previous_target_button, self.next_target_button,
+                       self.confirm_target_button, self.release_target_button):
+            tracking_layout.addWidget(button)
+        right.addWidget(tracking_group)
+
         joystick_group = QtWidgets.QGroupBox("Joystick")
         joystick_layout = QtWidgets.QVBoxLayout(joystick_group)
         device_row = QtWidgets.QHBoxLayout()
@@ -558,9 +700,18 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             tile.stop_requested.connect(self._stop_camera_by_id)
             tile.reconnect_requested.connect(self._restart_camera_preview)
             tile.size_changed.connect(self._on_preview_size)
+            tile.target_clicked.connect(self._choose_target_at)
         self.refresh_button.clicked.connect(self._refresh_devices)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
         self.map_controller_action.triggered.connect(self._open_mapping_dialog)
+        self.authority_action.toggled.connect(self._set_authority)
+        self.api_settings_action.triggered.connect(self._configure_api)
+        self.ai_action.toggled.connect(self._toggle_ai)
+        self.companion_action.triggered.connect(self._configure_companion)
+        self.previous_target_button.clicked.connect(lambda: self._cycle_target(-1))
+        self.next_target_button.clicked.connect(lambda: self._cycle_target(1))
+        self.confirm_target_button.clicked.connect(self._confirm_target)
+        self.release_target_button.clicked.connect(self._release_target)
         for action in (self.sidebar_action, self.controls_action, self.empty_cameras_action):
             action.toggled.connect(self._view_changed)
 
@@ -598,7 +749,119 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _save_settings(self, *_args) -> None:
         self.profile.pan_speed = self.pan_speed.value()
         self.profile.zoom_speed = self.zoom_speed.value()
+        self.router.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
+        self.tracking.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
         self._save_profile()
+
+    def _configure_api(self) -> None:
+        dialog = ApiSettingsDialog(self.profile, self)
+        if dialog.exec_() != QtWidgets.QDialog.Accepted:
+            return
+        self._stop_api()
+        self.profile.api_enabled = dialog.enabled.isChecked()
+        self.profile.api_host = dialog.scope.currentData()
+        self.profile.api_port = dialog.port.value()
+        self.profile.api_token = dialog.token.text()
+        self._save_profile()
+        self._start_api()
+
+    def _configure_companion(self) -> None:
+        dialog = CompanionSettingsDialog(
+            self.profile.companion, self.profile.cameras,
+            self.companion_monitor.snapshot(), self,
+        )
+        if dialog.exec_() != QtWidgets.QDialog.Accepted or dialog.config_result is None:
+            return
+        self.companion_monitor.stop()
+        self.profile.companion = dialog.config_result
+        self.companion_monitor = CompanionMonitor(self.profile.companion)
+        self.companion_monitor.start()
+        self._save_profile()
+        if self._api_server is not None:
+            self._stop_api()
+            self._start_api()
+        self._update_integrations()
+
+    def _toggle_ai(self, enabled: bool) -> None:
+        try:
+            if enabled:
+                self.tracking.start()
+            else:
+                self.tracking.stop()
+        except (RuntimeError, OSError) as exc:
+            with QtCore.QSignalBlocker(self.ai_action):
+                self.ai_action.setChecked(False)
+            if not enabled:
+                for worker in self._preview_workers.values():
+                    worker.set_analysis_enabled(False)
+            self.statusBar().showMessage(str(exc))
+            return
+        for worker in self._preview_workers.values():
+            worker.set_analysis_enabled(enabled)
+        if enabled:
+            self._arm_takeover()
+        self._update_integrations()
+
+    def _choose_target_at(self, camera_id: str, x: float, y: float) -> None:
+        if not self.tracking.snapshot()["enabled"]:
+            return
+        target = self.tracking.choose_at(camera_id, x, y)
+        if target is not None:
+            self.statusBar().showMessage(f"Person {target} selected. Press Track selected to follow.")
+
+    def _cycle_target(self, direction: int) -> None:
+        camera_id = self.router.selected_id
+        if camera_id is None:
+            return
+        target = self.tracking.cycle(camera_id, direction)
+        self.statusBar().showMessage(
+            f"Person {target} selected. Press Track selected to follow."
+            if target is not None else "No detected people in the selected preview."
+        )
+
+    def _confirm_target(self) -> None:
+        camera_id = self.router.selected_id
+        if camera_id is None:
+            return
+        try:
+            target = self.tracking.confirm(camera_id)
+            self._arm_takeover()
+            self.statusBar().showMessage(f"Following person {target} on the selected camera.")
+        except (ValueError, OSError, PermissionError) as exc:
+            self.statusBar().showMessage(f"Tracking could not start: {exc}")
+
+    def _release_target(self) -> None:
+        camera_id = self.router.selected_id
+        if camera_id is None:
+            return
+        try:
+            self.tracking.release(camera_id)
+            self._arm_takeover()
+            self.statusBar().showMessage("Tracking released on the selected camera.")
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not release tracking: {exc}")
+
+    def _start_api(self) -> None:
+        if not self.profile.api_enabled:
+            self.api_status_label.setText("API off")
+            return
+        try:
+            server = HttpApiServer(
+                self.router, self.profile.api_host, self.profile.api_port, self.profile.api_token,
+                tracking=self.tracking, companion=self.companion_monitor,
+            )
+            server.start()
+            self._api_server = server
+            self.api_status_label.setText(f"API {server.host}:{server.port}")
+        except (OSError, ValueError) as exc:
+            self.api_status_label.setText("API error")
+            self.statusBar().showMessage(f"Could not start HTTP API: {exc}")
+
+    def _stop_api(self) -> None:
+        if self._api_server is not None:
+            self._api_server.stop()
+            self._api_server = None
+        self.api_status_label.setText("API off")
 
     def _save_profile(self) -> None:
         try:
@@ -708,6 +971,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         dialog.deleteLater()
 
     def _refresh_camera_list(self, selected_id: str | None) -> None:
+        self.tracking.configure_cameras([camera.id for camera in self.profile.cameras])
         with QtCore.QSignalBlocker(self.camera_list):
             self.camera_list.clear()
             selected_row = -1
@@ -731,8 +995,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _select_camera(self, *_args) -> None:
         camera = self._current_camera()
         camera_id = camera.id if camera else None
+        previous_id = self.profile.selected_camera_id
         self.router.select(camera_id)
+        self.tracking.set_selected(camera_id)
         self.profile.selected_camera_id = camera_id
+        if camera_id is not None and camera_id != previous_id and not self._remote_selection_sync:
+            self.companion_monitor.route_selection(camera_id)
         self._pending_camera_id = None
         self._manual.clear()
         self._manual_focus = None
@@ -837,7 +1105,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _start_focus_worker(self, camera: Camera) -> None:
         self._focus_token += 1
         token = self._focus_token
-        worker = FocusStatusWorker(camera, token)
+        worker = FocusStatusWorker(camera, token, client_factory=self._status_client_factory)
         worker.signals.changed.connect(self._on_focus_status)
         worker.signals.exposure_changed.connect(self._on_exposure_status)
         self._focus_tokens[camera.id] = token
@@ -889,6 +1157,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._preview_token += 1
         token = self._preview_token
         worker = self._preview_factory(camera.rtsp_url, token)
+        worker.set_analysis_enabled(self.tracking.snapshot()["enabled"])
+        self.tracking.set_source(camera_id, worker.analysis_frame_buffer)
         worker.set_max_size(tile.preview_widget.width(), tile.preview_widget.height())
         worker.signals.status_changed.connect(self._on_preview_status)
         worker.signals.finished.connect(self._on_preview_finished)
@@ -900,6 +1170,10 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         worker.start()
 
     def _stop_camera_preview(self, camera_id: str) -> None:
+        try:
+            self.tracking.remove_source(camera_id)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not stop tracking before preview reconnect: {exc}")
         token = self._preview_tokens_by_camera.pop(camera_id, None)
         if token is not None:
             worker = self._preview_workers.get(token)
@@ -943,7 +1217,86 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.router.refresh_motion()
         except OSError as exc:
             self.statusBar().showMessage(f"Could not refresh camera motion: {exc}")
+        self._sync_dispatcher_state()
         self._update_motion_indicators()
+        self._update_integrations()
+
+    def _update_integrations(self) -> None:
+        tracking = self.tracking.snapshot()
+        production = self.companion_monitor.snapshot()
+        self.tracking.set_program(set(production["matched"]["program"]))
+        status = tracking["model_status"]
+        self.ai_status_label.setText(
+            "AI error" if status == "error" else f"AI {status}"
+        )
+        self.ai_status_label.setToolTip(tracking["error"])
+        if status == "error" and self.ai_action.isChecked():
+            with QtCore.QSignalBlocker(self.ai_action):
+                self.ai_action.setChecked(False)
+            for worker in self._preview_workers.values():
+                worker.set_analysis_enabled(False)
+            self.statusBar().showMessage(f"AI tracking failed: {tracking['error']}")
+        if production["enabled"]:
+            self.companion_status_label.setText(
+                "Companion connected" if production["connected"] else "Companion offline"
+            )
+        else:
+            self.companion_status_label.setText("Companion off")
+        self.companion_status_label.setToolTip(production["error"])
+        for camera_id, tile in self._preview_tiles_by_camera.items():
+            state = tracking["cameras"].get(camera_id, {})
+            tile.preview_widget.set_tracking(state)
+            if status == "ready":
+                count = len(state.get("candidates", []))
+                tile.tracking_label.setText(
+                    f"AI {state.get('status', 'idle')} · {state.get('inference_fps', 0):.0f} FPS"
+                    f" · {count} person{'s' if count != 1 else ''}"
+                )
+            else:
+                tile.tracking_label.setText(f"AI {status}")
+            tile.preview_widget.set_tally([
+                label for group, label in (("program", "PGM"), ("preview", "PVW"), ("monitor", "MON"))
+                if camera_id in production["matched"][group]
+            ])
+
+    def _sync_dispatcher_state(self) -> None:
+        epoch = self.router.control_epoch
+        if epoch != self._last_control_epoch:
+            self._last_control_epoch = epoch
+            camera_id = self.router.selected_id
+            if camera_id != self.profile.selected_camera_id and camera_id is not None:
+                self._remote_selection_sync = True
+                try:
+                    self._select_camera_by_id(camera_id)
+                finally:
+                    self._remote_selection_sync = False
+            elif self.router.control_target in (None, camera_id):
+                self._manual.clear()
+                self._manual_focus = None
+                self._arm_takeover()
+        with QtCore.QSignalBlocker(self.authority_action):
+            self.authority_action.setChecked(self.router.authority == "external")
+        self.authority_action.setText("Reclaim" if self.router.authority == "external" else "Keypad")
+        self.authority_action.setToolTip(
+            "Reclaim software control from the external PTZ keypad"
+            if self.router.authority == "external" else
+            "Stop software motion and give the external PTZ keypad control"
+        )
+
+    def _set_authority(self, external: bool) -> None:
+        try:
+            if external:
+                self.router.handover()
+                self.statusBar().showMessage("Hardware keypad has control. Software PTZ is paused.")
+            else:
+                self.router.reclaim()
+                self.statusBar().showMessage("Software control restored. Center the joystick before moving.")
+            self._sync_dispatcher_state()
+            self._update_motion_indicators()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Control handover failed: {exc}")
+            with QtCore.QSignalBlocker(self.authority_action):
+                self.authority_action.setChecked(self.router.authority == "external")
 
     def _update_motion_indicators(self) -> None:
         for camera_id, tile in self._preview_tiles_by_camera.items():
@@ -991,6 +1344,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             return
         dialog = CameraDialog(self, old)
         if dialog.exec_() != QtWidgets.QDialog.Accepted or dialog.camera is None:
+            return
+        try:
+            self.tracking.reset_camera(old.id)
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not stop tracking before camera edit: {exc}")
             return
         try:
             self.router.set_cameras([
@@ -1070,7 +1428,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         new_index = self.device_combo.currentData()
         if new_index != self._device_index:
             try:
-                self.router.stop()
+                self.router.stop_source("joystick")
             except OSError as exc:
                 self.statusBar().showMessage(f"Camera stop failed: {exc}")
             self._device_index = new_index
@@ -1103,20 +1461,21 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._save_profile()
 
     def _poll(self) -> None:
+        self._sync_dispatcher_state()
         reading = self.joystick.poll(self._device_index) if self._device_index is not None else None
         if reading is None:
             if self._mapping_dialog is not None:
                 self._mapping_dialog.receive_input(None)
             if self._connected:
                 try:
-                    self.router.stop()
+                    self.router.stop_source("joystick")
                 except OSError as exc:
                     self.statusBar().showMessage(f"Camera stop failed after joystick disconnect: {exc}")
                 self._connected = False
                 self._last_axes = []
                 self._last_buttons = []
                 self._arm_takeover()
-                self.joystick_label.setText("Joystick disconnected; camera stopped.")
+                self.joystick_label.setText("Joystick disconnected; joystick driven cameras stopped.")
             self._apply_inputs([], [], connected=False)
             return
 
@@ -1182,6 +1541,14 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._send_action("zoom_wide")
         if pressed_edge(mapping.autofocus_toggle_button):
             self._toggle_autofocus()
+        if pressed_edge(mapping.target_previous_button):
+            self._cycle_target(-1)
+        if pressed_edge(mapping.target_next_button):
+            self._cycle_target(1)
+        if pressed_edge(mapping.target_confirm_button):
+            self._confirm_target()
+        if pressed_edge(mapping.tracking_release_button):
+            self._release_target()
         if any(pressed_edge(index) for index in (
             mapping.iris_close_button, mapping.iris_close_drive_button
         )):
@@ -1212,7 +1579,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if near_down != far_down:
             direction = "near" if near_down else "far"
             if any(pressed_edge(index) for index in (near_buttons if near_down else far_buttons)):
-                self._manual_focus_pressed(direction)
+                self._manual_focus_pressed(direction, source="joystick")
             elif self._manual_focus == direction:
                 try:
                     self.router.focus(direction)
@@ -1230,6 +1597,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         motion = motion_from_joystick(
             axes, buttons, self.profile.mapping, self.pan_speed.value(), self.zoom_speed.value()
         ) if connected else Motion()
+        if connected:
+            self.router.observe_joystick(motion)
         if self._manual:
             pan_dir = 2 if "right" in self._manual else (1 if "left" in self._manual else 3)
             tilt_dir = 2 if "down" in self._manual else (1 if "up" in self._manual else 3)
@@ -1256,8 +1625,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             elif not self._takeover_input_changed(axes, buttons):
                 return
             self._takeover_pending = False
+        camera_id = self.router.selected_id
+        if (camera_id and not self._manual
+                and self.tracking.snapshot(camera_id)["cameras"].get(camera_id, {}).get("target_id") is not None
+                and CameraCommandDispatcher._is_neutral(motion)):
+            return
         try:
-            self.router.apply(motion)
+            self.router.apply(motion, source="manual" if self._manual else "joystick")
             self._update_motion_indicators()
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
@@ -1267,6 +1641,10 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self, axes: list[float] | None = None, buttons: list[bool] | None = None,
     ) -> None:
         self._takeover_pending = True
+        if self._connected and (axes is None or buttons is None) and self._device_index is not None:
+            reading = self.joystick.poll(self._device_index)
+            if reading is not None:
+                axes, buttons = reading
         self._takeover_axes = list(axes if axes is not None else self._last_axes) if self._connected else None
         self._takeover_buttons = list(buttons if buttons is not None else self._last_buttons) if self._connected else None
 
@@ -1296,7 +1674,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._apply_inputs(self._last_axes, self._last_buttons, self._connected)
             return
         try:
-            self.router.apply(Motion())
+            self.router.apply(Motion(), source="manual")
             self._update_motion_indicators()
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA stop failed: {exc}")
@@ -1307,7 +1685,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._manual_focus = None
         self._arm_takeover()
         try:
-            self.router.stop()
+            if not self.router.stop():
+                self.statusBar().showMessage("External hardware control is active.")
+                return False
             self._update_motion_indicators()
             self.statusBar().showMessage("Selected camera stopped. Move the joystick to resume.")
             return True
@@ -1324,7 +1704,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._manual_focus = None
             self._arm_takeover()
         try:
-            self.router.stop_camera(camera_id)
+            if not self.router.stop_camera(camera_id):
+                self.statusBar().showMessage("External hardware control is active.")
+                return False
             self._update_motion_indicators()
             self.statusBar().showMessage(f"{camera.name} stopped.")
             return True
@@ -1337,7 +1719,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._manual_focus = None
         self._arm_takeover()
         try:
-            self.router.stop_all()
+            if not self.router.stop_all():
+                self.statusBar().showMessage("External hardware control is active.")
+                return False
             self._update_motion_indicators()
             self.statusBar().showMessage("All cameras stopped. Move the joystick to resume.")
             return True
@@ -1429,11 +1813,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
 
-    def _manual_focus_pressed(self, direction: str) -> None:
+    def _manual_focus_pressed(self, direction: str, source: str = "manual") -> None:
         if not self._ensure_manual_focus():
             return
         try:
-            self.router.focus(direction)
+            self.router.focus(direction, source=source)
             self._manual_focus = direction
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
@@ -1454,6 +1838,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.device_timer.stop()
         self.preview_timer.stop()
         self.motion_timer.stop()
+        self._stop_api()
+        self.companion_monitor.stop()
+        try:
+            self.tracking.stop()
+        except OSError as exc:
+            self.statusBar().showMessage(f"Could not stop AI motion: {exc}")
         self._stop_all_now()
         for camera_id in list(self._preview_tokens_by_camera):
             self._stop_camera_preview(camera_id)

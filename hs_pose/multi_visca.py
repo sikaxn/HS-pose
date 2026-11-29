@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 from uuid import uuid4
 
 from hs_pose.constants import BASE_DIR, DEFAULT_VISCA_PORT
+from hs_pose.companion_integration import CompanionConfig
 from hs_pose.visca_over_ip import ViscaOverIpClient
 
 
@@ -80,6 +81,10 @@ class JoystickMapping:
     stop_3_button: int = -1
     stop_4_button: int = -1
     stop_all_button: int = -1
+    target_previous_button: int = -1
+    target_next_button: int = -1
+    target_confirm_button: int = -1
+    tracking_release_button: int = -1
     autofocus_toggle_button: int = -1
     iris_close_button: int = -1
     iris_open_button: int = -1
@@ -136,6 +141,10 @@ class JoystickMapping:
             stop_3_button=index("stop_3_button", -1, 127),
             stop_4_button=index("stop_4_button", -1, 127),
             stop_all_button=index("stop_all_button", -1, 127),
+            target_previous_button=index("target_previous_button", -1, 127),
+            target_next_button=index("target_next_button", -1, 127),
+            target_confirm_button=index("target_confirm_button", -1, 127),
+            tracking_release_button=index("tracking_release_button", -1, 127),
             autofocus_toggle_button=index("autofocus_toggle_button", -1, 127),
             iris_close_button=index("iris_close_button", -1, 127),
             iris_open_button=index("iris_open_button", -1, 127),
@@ -203,6 +212,11 @@ class ControllerProfile:
     show_sidebar: bool = True
     show_controls: bool = True
     show_empty_cameras: bool = False
+    api_enabled: bool = False
+    api_host: str = "127.0.0.1"
+    api_port: int = 8765
+    api_token: str = ""
+    companion: CompanionConfig = field(default_factory=CompanionConfig)
 
 
 def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
@@ -314,6 +328,12 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         show_sidebar=bool(data.get("show_sidebar", True)),
         show_controls=bool(data.get("show_controls", True)),
         show_empty_cameras=bool(data.get("show_empty_cameras", False)),
+        api_enabled=bool(data.get("api_enabled", False)),
+        api_host=str(data.get("api_host", "127.0.0.1"))
+        if data.get("api_host") in ("127.0.0.1", "0.0.0.0") else "127.0.0.1",
+        api_port=speed("api_port", 8765, 1, 65535),
+        api_token=str(data.get("api_token") or ""),
+        companion=CompanionConfig.from_dict(data.get("companion", {})),
     )
 
 
@@ -329,6 +349,11 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "show_sidebar": profile.show_sidebar,
         "show_controls": profile.show_controls,
         "show_empty_cameras": profile.show_empty_cameras,
+        "api_enabled": profile.api_enabled,
+        "api_host": profile.api_host,
+        "api_port": profile.api_port,
+        "api_token": profile.api_token,
+        "companion": asdict(profile.companion),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name = None
@@ -437,7 +462,7 @@ class ViscaRouter:
         self._states: dict[str, _CameraDriveState] = {}
         self.selected_id: str | None = None
 
-    def set_cameras(self, cameras: Sequence[Camera]) -> None:
+    def set_cameras(self, cameras: Sequence[Camera], stop_changed: bool = True) -> None:
         new = {camera.id: camera for camera in cameras}
         changed = {
             camera_id for camera_id, old in self._cameras.items()
@@ -445,7 +470,7 @@ class ViscaRouter:
         }
         errors = []
         for camera_id in changed:
-            if camera_id in self._clients:
+            if stop_changed and camera_id in self._clients:
                 try:
                     self.stop_camera(camera_id)
                 except OSError as exc:
@@ -516,10 +541,15 @@ class ViscaRouter:
             raise errors[0]
 
     def apply(self, motion: Motion) -> None:
-        client = self.client()
+        if self.selected_id is not None:
+            self.apply_to(self.selected_id, motion)
+
+    def apply_to(self, camera_id: str, motion: Motion) -> None:
+        """Send movement to a camera without changing joystick selection."""
+        client = self._client_for(camera_id)
         if client is None:
             return
-        state = self._states.setdefault(self.selected_id, _CameraDriveState())
+        state = self._states.setdefault(camera_id, _CameraDriveState())
         now = self._clock()
         pan = (motion.pan_speed, motion.tilt_speed, motion.pan_dir, motion.tilt_dir)
         zoom = (motion.zoom_dir, motion.zoom_speed)
@@ -578,10 +608,14 @@ class ViscaRouter:
 
     def focus(self, direction: str | None) -> None:
         """Keep a manual focus drive bound to the selected camera."""
-        client = self.client()
+        if self.selected_id is not None:
+            self.focus_camera(self.selected_id, direction)
+
+    def focus_camera(self, camera_id: str, direction: str | None) -> None:
+        client = self._client_for(camera_id)
         if client is None:
             return
-        state = self._states.setdefault(self.selected_id, _CameraDriveState())
+        state = self._states.setdefault(camera_id, _CameraDriveState())
         if direction not in (None, "near", "far"):
             raise ValueError("Focus direction must be near, far, or None.")
         if direction is None:

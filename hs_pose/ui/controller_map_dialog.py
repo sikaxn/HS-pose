@@ -38,6 +38,12 @@ BUTTON_GROUPS = (
         ("stop_4_button", "Stop camera 4"),
         ("stop_all_button", "Stop all cameras"),
     )),
+    ("AI tracking", (
+        ("target_previous_button", "Previous detected person"),
+        ("target_next_button", "Next detected person"),
+        ("target_confirm_button", "Track selected person"),
+        ("tracking_release_button", "Release selected camera tracking"),
+    )),
     ("Movement and lens", (
         ("home_button", "Home selected camera"),
         ("zoom_wide_button", "Full wide zoom"),

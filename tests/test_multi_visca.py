@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+from urllib import error as url_error, request as url_request
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -12,6 +13,9 @@ import numpy as np
 from PyQt5 import QtGui, QtWidgets
 
 from hs_pose.joystick_input import JoystickDevice
+from hs_pose.command_dispatcher import CameraCommandDispatcher, ControlAuthorityError
+from hs_pose.demo_cameras import DemoCameraState, DemoPreviewWorker, DemoViscaClient, demo_profile
+from hs_pose.http_api import HttpApiServer
 from hs_pose.multi_visca import (
     Camera, ControllerProfile, JoystickMapping, Motion, ViscaRouter,
     farmstick_mapping, load_profile, motion_from_joystick, save_profile,
@@ -236,6 +240,139 @@ class TestRouting(unittest.TestCase):
         self.assertEqual(self.clients["a"].commands[before:], [("pan_tilt", 8, 1, 2, 3)])
 
 
+class TestCommandDispatcher(unittest.TestCase):
+    def setUp(self):
+        self.tick = [10.0]
+        self.clients = {}
+
+        def factory(camera):
+            self.clients[camera.id] = FakeClient(camera)
+            return self.clients[camera.id]
+
+        self.dispatcher = CameraCommandDispatcher(
+            ViscaRouter(client_factory=factory, clock=lambda: self.tick[0]),
+            clock=lambda: self.tick[0],
+        )
+        self.dispatcher.set_cameras([
+            Camera("a", "A", "127.0.0.1"), Camera("b", "B", "127.0.0.2"),
+        ])
+        self.dispatcher.select("a")
+
+    def test_joystick_disconnect_stops_its_latched_cameras_only(self):
+        self.dispatcher.apply(Motion(2, 3, 8, 1))
+        self.dispatcher.select("b")
+        self.dispatcher.move_camera("b", Motion(1, 3, 8, 1), 300)
+        self.dispatcher.stop_source("joystick")
+        self.assertFalse(self.dispatcher.is_moving("a"))
+        self.assertTrue(self.dispatcher.is_moving("b"))
+        self.assertEqual(self.dispatcher.owner("b"), "api")
+
+    def test_remote_motion_expires_but_manual_takeover_cancels_expiry(self):
+        self.dispatcher.move_camera("a", Motion(2, 3, 8, 1), 300)
+        self.tick[0] = 10.31
+        self.dispatcher.expire_remote_moves()
+        self.assertFalse(self.dispatcher.is_moving("a"))
+        self.dispatcher.move_camera("a", Motion(2, 3, 8, 1), 300)
+        self.dispatcher.apply(Motion(1, 3, 4, 1))
+        self.tick[0] = 11.0
+        self.dispatcher.expire_remote_moves()
+        self.assertTrue(self.dispatcher.is_moving("a"))
+        self.assertEqual(self.dispatcher.owner("a"), "joystick")
+
+    def test_handover_stops_all_and_blocks_new_packets_until_reclaim_and_neutral(self):
+        self.dispatcher.apply(Motion(2, 3, 8, 1))
+        self.dispatcher.select("b")
+        self.dispatcher.apply(Motion(1, 3, 8, 1))
+        self.dispatcher.handover()
+        self.assertEqual(self.dispatcher.authority, "external")
+        self.assertFalse(self.dispatcher.is_moving("a"))
+        self.assertFalse(self.dispatcher.is_moving("b"))
+        counts = {key: len(client.commands) for key, client in self.clients.items()}
+        self.assertFalse(self.dispatcher.apply(Motion(2, 3, 8, 1)))
+        self.assertFalse(self.dispatcher.stop_all())
+        with self.assertRaises(ControlAuthorityError):
+            self.dispatcher.client().home()
+        self.dispatcher.refresh_motion()
+        self.assertEqual({key: len(client.commands) for key, client in self.clients.items()}, counts)
+        self.dispatcher.reclaim()
+        self.assertFalse(self.dispatcher.apply(Motion(2, 3, 8, 1)))
+        self.dispatcher.observe_joystick(Motion())
+        self.assertTrue(self.dispatcher.apply(Motion(2, 3, 8, 1)))
+        self.assertTrue(self.dispatcher.is_moving("b"))
+
+    def test_api_selection_does_not_stop_previous_camera(self):
+        self.dispatcher.apply(Motion(2, 3, 8, 1))
+        before = len(self.clients["a"].commands)
+        self.dispatcher.select("b", source="api")
+        self.assertEqual(len(self.clients["a"].commands), before)
+        self.assertTrue(self.dispatcher.is_moving("a"))
+        self.assertEqual(self.dispatcher.control_epoch, 1)
+
+    def test_failed_stop_during_handover_still_blocks_new_software_motion(self):
+        self.dispatcher.apply(Motion(2, 3, 8, 1))
+        self.clients["a"].pan_tilt_stop = lambda: (_ for _ in ()).throw(OSError("send failed"))
+        with self.assertRaises(OSError):
+            self.dispatcher.handover()
+        self.assertEqual(self.dispatcher.authority, "external")
+        self.assertFalse(self.dispatcher.apply(Motion(2, 3, 8, 1)))
+
+
+class TestHttpApi(unittest.TestCase):
+    def test_local_api_auth_selection_move_stop_and_handover(self):
+        clients = {}
+
+        def factory(camera):
+            clients[camera.id] = FakeClient(camera)
+            return clients[camera.id]
+
+        dispatcher = CameraCommandDispatcher(ViscaRouter(client_factory=factory))
+        dispatcher.set_cameras([Camera("a", "A", "127.0.0.1")])
+        server = HttpApiServer(dispatcher, port=0, token="test-secret")
+        server.start()
+
+        def call(method, path, body=None, token="test-secret"):
+            payload = json.dumps(body).encode() if body is not None else None
+            headers = {"Authorization": f"Bearer {token}"} if token else {}
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+            req = url_request.Request(
+                f"http://127.0.0.1:{server.port}{path}",
+                data=payload, headers=headers, method=method,
+            )
+            with url_request.urlopen(req, timeout=2) as response:
+                return json.load(response)
+
+        try:
+            with self.assertRaises(url_error.HTTPError) as unauthorized:
+                call("GET", "/api/v1/status", token="")
+            self.assertEqual(unauthorized.exception.code, 401)
+            self.assertEqual(call("GET", "/api/v1/status")["authority"], "software")
+            call("POST", "/api/v1/cameras/select", {"camera_id": "a"})
+            call("POST", "/api/v1/cameras/a/move", {
+                "pan": 0.5, "tilt": 0, "zoom": 0, "duration_ms": 300,
+            })
+            self.assertTrue(dispatcher.is_moving("a"))
+            call("POST", "/api/v1/cameras/a/stop")
+            self.assertFalse(dispatcher.is_moving("a"))
+            call("PUT", "/api/v1/control-authority", {"authority": "external"})
+            with self.assertRaises(url_error.HTTPError) as blocked:
+                call("POST", "/api/v1/cameras/a/move", {"pan": 1})
+            self.assertEqual(blocked.exception.code, 409)
+            call("PUT", "/api/v1/control-authority", {"authority": "software"})
+            self.assertEqual(call("GET", "/api/v1/control-authority")["authority"], "software")
+            with self.assertRaises(url_error.HTTPError) as invalid:
+                call("POST", "/api/v1/cameras/a/move", {"pan": 1, "duration_ms": 3000})
+            self.assertEqual(invalid.exception.code, 400)
+        finally:
+            server.stop()
+
+    def test_lan_api_requires_token(self):
+        with self.assertRaises(ValueError):
+            HttpApiServer(CameraCommandDispatcher(), host="0.0.0.0", port=0)
+        with self.assertRaises(ValueError):
+            HttpApiServer(CameraCommandDispatcher(), host="0.0.0.0", port=0, token="short")
+
+
 class FakeSocket:
     packets = []
 
@@ -329,6 +466,34 @@ class TestProfileAndUi(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
+    def test_demo_previews_and_clients_work_without_camera_network(self):
+        profile = demo_profile()
+        states = {camera.host: DemoCameraState(number) for number, camera in enumerate(profile.cameras, 1)}
+        client_factory = lambda camera: DemoViscaClient(camera, states[camera.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            joystick = FakeJoystick()
+            joystick.devices = []
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=client_factory),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=client_factory,
+            )
+            self.assertEqual(len(window._preview_tokens_by_camera), 4)
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                self.app.processEvents()
+                window._draw_preview_frame()
+                if all(worker.published_frames for worker in window._preview_workers.values()):
+                    break
+                time.sleep(0.01)
+            self.assertTrue(all(worker.published_frames for worker in window._preview_workers.values()))
+            client_factory(profile.cameras[0]).pan_tilt(24, 1, 2, 3)
+            time.sleep(0.08)
+            self.assertGreater(states[profile.cameras[0].host].snapshot()[0], 0)
+            window.close()
+
     def test_profile_round_trip_and_invalid_camera_skip(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cameras.json"
@@ -336,11 +501,16 @@ class TestProfileAndUi(unittest.TestCase):
                 cameras=[Camera("a", "Stage left", "127.0.0.1")],
                 selected_camera_id="a",
                 mapping=JoystickMapping(zoom_axis=2),
+                api_enabled=True, api_host="0.0.0.0", api_port=9000, api_token="test-token",
             )
             save_profile(profile, path)
             loaded = load_profile(path)
             self.assertEqual(loaded.cameras, profile.cameras)
             self.assertEqual(loaded.mapping.zoom_axis, 2)
+            self.assertEqual(
+                (loaded.api_enabled, loaded.api_host, loaded.api_port, loaded.api_token),
+                (True, "0.0.0.0", 9000, "test-token"),
+            )
             data = json.loads(path.read_text())
             data["cameras"].append({"id": "bad", "name": "Bad", "host": "not an IP"})
             path.write_text(json.dumps(data))
@@ -777,6 +947,36 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(len(clients["b"].commands), b_commands)
             self.assertTrue(window.router.is_moving("a"))
             self.assertTrue(window.router.is_moving("b"))
+            window.close()
+
+    def test_remote_selection_and_handover_sync_to_window_without_camera(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                cameras=[Camera("a", "A", "127.0.0.1"), Camera("b", "B", "127.0.0.2")],
+                selected_camera_id="a",
+            ), path)
+            joystick = FakeJoystick()
+            joystick.devices = []
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=FakeClient)
+            )
+            window._manual_pressed("left")
+            window.router.move_camera("b", Motion(2, 3, 8, 1))
+            window._poll()
+            self.assertIn("left", window._manual)
+            self.assertEqual(window.camera_list.currentRow(), 0)
+            window.router.select("b", source="api")
+            window._poll()
+            self.assertEqual(window.camera_list.currentRow(), 1)
+            self.assertEqual(window.profile.selected_camera_id, "b")
+            window.router.handover()
+            window._poll()
+            self.assertTrue(window.authority_action.isChecked())
+            self.assertFalse(window.router.is_moving("a"))
+            self.assertFalse(window.router.is_moving("b"))
+            window.authority_action.trigger()
+            self.assertEqual(window.router.authority, "software")
             window.close()
 
     def test_previews_stay_live_during_camera_selection(self):
