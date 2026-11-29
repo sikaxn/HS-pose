@@ -20,12 +20,13 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         self.resize(1180, 680)
         self.config_result: CompanionConfig | None = None
         self._camera_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
+        self._command_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         self._flag_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         layout = QtWidgets.QVBoxLayout(self)
 
         intro = QtWidgets.QLabel(
             "Read Companion variables and match their values to PTZ cameras, including individual live flags. "
-            "Camera selection can press a configured Companion button for preview or AUX. "
+            "Map each camera to Companion buttons for preview, program cut, and program transition. "
             "Companion is optional; manual PTZ and AI continue if it disconnects."
         )
         intro.setWordWrap(True)
@@ -65,10 +66,9 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
             layout.addWidget(current)
 
         tabs = QtWidgets.QTabWidget()
-        table = QtWidgets.QTableWidget(len(cameras), 6)
+        table = QtWidgets.QTableWidget(len(cameras), 4)
         table.setHorizontalHeaderLabels((
             "Camera", "Program matches", "Preview matches", "Monitor matches",
-            "Preview button", "AUX button",
         ))
         table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
         table.verticalHeader().setVisible(False)
@@ -84,16 +84,34 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
                 edit.setToolTip("Exact values accepted from this variable, separated by commas")
                 table.setCellWidget(row, column, edit)
                 edits[group] = edit
-            for column, group, actions in (
-                (4, "preview_action", config.preview_actions),
-                (5, "monitor_action", config.monitor_actions),
-            ):
-                edit = QtWidgets.QLineEdit(actions.get(camera.id, ""))
-                edit.setPlaceholderText("page/row/column")
-                table.setCellWidget(row, column, edit)
-                edits[group] = edit
             self._camera_rows[camera.id] = edits
-        tabs.addTab(table, "Shared source values and routing")
+        tabs.addTab(table, "Shared source values")
+
+        commands = QtWidgets.QTableWidget(len(cameras), 5)
+        commands.setHorizontalHeaderLabels((
+            "Camera", "Switch to preview", "Program · direct cut",
+            "Program · transition", "AUX / monitor",
+        ))
+        commands.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.Stretch)
+        commands.verticalHeader().setVisible(False)
+        for row, camera in enumerate(cameras):
+            name = QtWidgets.QTableWidgetItem(camera.name)
+            name.setFlags(name.flags() & ~QtCore.Qt.ItemIsEditable)
+            commands.setItem(row, 0, name)
+            edits = {}
+            for column, key, locations in (
+                (1, "preview_action", config.preview_actions),
+                (2, "program_cut_action", config.program_cut_actions),
+                (3, "program_transition_action", config.program_transition_actions),
+                (4, "monitor_action", config.monitor_actions),
+            ):
+                edit = QtWidgets.QLineEdit(locations.get(camera.id, ""))
+                edit.setPlaceholderText("17/1/1")
+                edit.setToolTip("Companion page/row/column button location")
+                commands.setCellWidget(row, column, edit)
+                edits[key] = edit
+            self._command_rows[camera.id] = edits
+        tabs.addTab(commands, "Camera commands")
 
         flags = QtWidgets.QTableWidget(len(cameras), 7)
         flags.setHorizontalHeaderLabels((
@@ -128,7 +146,8 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         layout.addWidget(tabs, 1)
         hint = QtWidgets.QLabel(
             "Matching is exact after trimming spaces. Unmatched sources are valid. "
-            "Selection routes only when a button location is set; tally changes do not reassign the joystick."
+            "Enter button locations as page/row/column, for example 17/1/1. "
+            "Selection routes preview or AUX when mapped; the trigger uses CUT or TRANS mode."
         )
         hint.setWordWrap(True)
         layout.addWidget(hint)
@@ -155,13 +174,21 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         individual_variables = {}
         individual_values = {}
         preview_actions = {}
+        program_cut_actions = {}
+        program_transition_actions = {}
         monitor_actions = {}
         for camera_id, edits in self._camera_rows.items():
             matches[camera_id] = {
                 group: [value.strip() for value in edits[group].text().split(",") if value.strip()]
                 for group in ("program", "preview", "monitor")
             }
-            for group, target in (("preview_action", preview_actions), ("monitor_action", monitor_actions)):
+        for camera_id, edits in self._command_rows.items():
+            for group, target in (
+                ("preview_action", preview_actions),
+                ("program_cut_action", program_cut_actions),
+                ("program_transition_action", program_transition_actions),
+                ("monitor_action", monitor_actions),
+            ):
                 location = edits[group].text().strip()
                 if location and not ACTION_PATTERN.fullmatch(location):
                     QtWidgets.QMessageBox.warning(
@@ -191,6 +218,8 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
             monitor_variable=variables["monitor"], matches=matches,
             individual_variables=individual_variables,
             individual_values=individual_values,
-            preview_actions=preview_actions, monitor_actions=monitor_actions,
+            preview_actions=preview_actions, program_cut_actions=program_cut_actions,
+            program_transition_actions=program_transition_actions,
+            monitor_actions=monitor_actions,
         )
         self.accept()

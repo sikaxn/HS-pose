@@ -562,10 +562,21 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         preview_layout = QtWidgets.QVBoxLayout(preview_group)
         self.preview_layout = preview_layout
         preview_header = QtWidgets.QHBoxLayout()
-        grid_hint = QtWidgets.QLabel("Click a preview to select it. Blue is active; orange is queued.")
+        grid_hint = QtWidgets.QLabel("Blue: selected · orange: queued")
         grid_hint.setWordWrap(True)
         grid_hint.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         preview_header.addWidget(grid_hint, 1)
+        self.preview_selected_button = QtWidgets.QPushButton("PREVIEW")
+        self.preview_selected_button.setToolTip("Press this camera's mapped Companion preview button")
+        preview_header.addWidget(self.preview_selected_button)
+        self.switch_mode_button = QtWidgets.QPushButton()
+        self.switch_mode_button.setCheckable(True)
+        self.switch_mode_button.setChecked(self.profile.switch_mode == "transition")
+        self.switch_mode_button.setToolTip("Toggle the trigger between direct cut and transition")
+        preview_header.addWidget(self.switch_mode_button)
+        self.switch_current_button = QtWidgets.QPushButton("SWITCH CURRENT")
+        self.switch_current_button.setToolTip("Switch the selected camera to program using the displayed mode")
+        preview_header.addWidget(self.switch_current_button)
         self.stop_all_button = QtWidgets.QPushButton("STOP ALL")
         self.stop_all_button.setToolTip("Stop motion on every configured camera")
         self.stop_all_button.setStyleSheet("color: #aa3825; font-weight: bold;")
@@ -708,6 +719,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.api_settings_action.triggered.connect(self._configure_api)
         self.ai_action.toggled.connect(self._toggle_ai)
         self.companion_action.triggered.connect(self._configure_companion)
+        self.preview_selected_button.clicked.connect(self._preview_current)
+        self.switch_mode_button.toggled.connect(self._set_switch_mode)
+        self.switch_current_button.clicked.connect(self._switch_current)
         self.previous_target_button.clicked.connect(lambda: self._cycle_target(-1))
         self.next_target_button.clicked.connect(lambda: self._cycle_target(1))
         self.confirm_target_button.clicked.connect(self._confirm_target)
@@ -781,6 +795,51 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._stop_api()
             self._start_api()
         self._update_integrations()
+
+    def _set_switch_mode(self, transition: bool) -> None:
+        self.profile.switch_mode = "transition" if transition else "cut"
+        self._update_switch_ui()
+        self._save_profile()
+
+    def _update_switch_ui(self) -> None:
+        transition = self.profile.switch_mode == "transition"
+        with QtCore.QSignalBlocker(self.switch_mode_button):
+            self.switch_mode_button.setChecked(transition)
+        self.switch_mode_button.setText("MODE: TRANS" if transition else "MODE: CUT")
+        self.switch_mode_button.setStyleSheet(
+            "font-weight: bold; color: #0c6547;" if transition else
+            "font-weight: bold; color: #a84220;"
+        )
+        camera = self._current_camera()
+        self.preview_selected_button.setEnabled(camera is not None)
+        self.switch_current_button.setEnabled(camera is not None)
+        self.switch_current_button.setText(f"TAKE · {'TRANS' if transition else 'CUT'}")
+        self.switch_current_button.setToolTip(
+            f"Switch {camera.name} to program" if camera else "Select a camera to switch"
+        )
+
+    def _preview_current(self) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        try:
+            location = self.companion_monitor.preview_camera(camera.id)
+        except (ValueError, RuntimeError) as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        self.statusBar().showMessage(f"{camera.name} preview queued on Companion ({location}).")
+
+    def _switch_current(self) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        try:
+            location = self.companion_monitor.switch_camera(camera.id, self.profile.switch_mode)
+        except (ValueError, RuntimeError) as exc:
+            self.statusBar().showMessage(str(exc))
+            return
+        mode = "transition" if self.profile.switch_mode == "transition" else "direct cut"
+        self.statusBar().showMessage(f"{camera.name} {mode} queued on Companion ({location}).")
 
     def _toggle_ai(self, enabled: bool) -> None:
         try:
@@ -1014,6 +1073,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             if camera else "Add a camera to begin."
         )
         self._highlight_preview_tiles()
+        self._update_switch_ui()
 
     def _highlight_preview_tiles(self) -> None:
         for tile in self.preview_tiles:
@@ -1541,6 +1601,10 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._send_action("zoom_wide")
         if pressed_edge(mapping.autofocus_toggle_button):
             self._toggle_autofocus()
+        if pressed_edge(mapping.switch_mode_button):
+            self.switch_mode_button.setChecked(not self.switch_mode_button.isChecked())
+        if pressed_edge(mapping.trigger_switch_button):
+            self._switch_current()
         if pressed_edge(mapping.target_previous_button):
             self._cycle_target(-1)
         if pressed_edge(mapping.target_next_button):
@@ -1563,7 +1627,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             mapping.camera_1_button, mapping.camera_2_button,
             mapping.camera_3_button, mapping.camera_4_button,
         )):
-            if pressed_edge(button_index):
+            if button_index != mapping.trigger_switch_button and pressed_edge(button_index):
                 self._select_row(slot)
                 break
         if self.router.selected_id != selected_before:

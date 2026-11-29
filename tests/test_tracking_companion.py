@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5 import QtWidgets
 
+from hs_pose.joystick_input import JoystickDevice
 from hs_pose.command_dispatcher import CameraCommandDispatcher
 from hs_pose.companion_integration import (
     CompanionClient, CompanionConfig, CompanionMonitor,
@@ -21,7 +22,7 @@ from hs_pose.companion_integration import (
 from hs_pose.http_api import HttpApiServer
 from hs_pose.multi_camera_tracking import TrackingCoordinator
 from hs_pose.multi_visca import (
-    Camera, ControllerProfile, Motion, ViscaRouter, load_profile, save_profile,
+    Camera, ControllerProfile, JoystickMapping, Motion, ViscaRouter, load_profile, save_profile,
 )
 from hs_pose.demo_cameras import (
     DemoCameraState, DemoPoseModel, DemoPreviewWorker, DemoViscaClient, demo_profile,
@@ -216,6 +217,8 @@ class CompanionTests(unittest.TestCase):
                 },
                 individual_values={"a": {"program": ["true", "1"]}},
                 preview_actions={"a": "1/0/2"}, monitor_actions={"a": "2/0/1"},
+                program_cut_actions={"a": "17/1/1"},
+                program_transition_actions={"a": "17/2/1"},
             )
             monitor = CompanionMonitor(config)
             monitor.poll_once()
@@ -244,6 +247,16 @@ class CompanionTests(unittest.TestCase):
                 time.sleep(0.01)
             split.stop()
             self.assertIn(("POST", "/api/location/2/0/1/press"), received)
+            switching = CompanionMonitor(config)
+            switching.start()
+            self.assertEqual(switching.switch_camera("a", "cut"), "17/1/1")
+            self.assertEqual(switching.switch_camera("a", "transition"), "17/2/1")
+            deadline = time.monotonic() + 1
+            while ("POST", "/api/location/17/2/1/press") not in received and time.monotonic() < deadline:
+                time.sleep(0.01)
+            switching.stop()
+            self.assertIn(("POST", "/api/location/17/1/1/press"), received)
+            self.assertIn(("POST", "/api/location/17/2/1/press"), received)
             self.assertEqual(CompanionClient(config.base_url).read_variable("$(custom:preview)"), "Camera A")
             outgoing_only = CompanionMonitor(CompanionConfig(
                 enabled=True, base_url=config.base_url, preview_actions={"a": "1/0/2"},
@@ -374,7 +387,10 @@ class IntegrationUiTests(unittest.TestCase):
         dialog._flag_rows["a"]["program_variable"].setText("$(custom:camA_live)")
         dialog._flag_rows["a"]["program_values"].setText("true, on")
         dialog._flag_rows["a"]["preview_variable"].setText("$(vmix:input_3_mix_1_tally_preview)")
-        dialog._camera_rows["a"]["monitor_action"].setText("2/0/4")
+        dialog._command_rows["a"]["monitor_action"].setText("2/0/4")
+        dialog._command_rows["a"]["preview_action"].setText("17/0/1")
+        dialog._command_rows["a"]["program_cut_action"].setText("17/1/1")
+        dialog._command_rows["a"]["program_transition_action"].setText("17/2/1")
         dialog._save()
         self.assertEqual(dialog.config_result.operator_mode, "split")
         self.assertEqual(dialog.config_result.matches["a"]["program"], ["1", "Camera A"])
@@ -384,7 +400,72 @@ class IntegrationUiTests(unittest.TestCase):
             "$(vmix:input_3_mix_1_tally_preview)",
         )
         self.assertEqual(dialog.config_result.monitor_actions["a"], "2/0/4")
+        self.assertEqual(dialog.config_result.program_cut_actions["a"], "17/1/1")
+        self.assertEqual(dialog.config_result.program_transition_actions["a"], "17/2/1")
         dialog.close()
+
+    def test_trigger_switches_selected_camera_and_mode_button_persists(self):
+        profile = demo_profile()
+        profile.mapping = JoystickMapping(
+            trigger_switch_button=0, switch_mode_button=1, camera_1_button=0,
+        )
+        states = {camera.host: DemoCameraState(number) for number, camera in enumerate(profile.cameras, 1)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+
+        class Joystick:
+            error = ""
+
+            def __init__(self):
+                self.reading = ([0.0, 0.0], [False, False, False])
+
+            def refresh(self):
+                return [JoystickDevice(0, "Test joystick", "test-guid", 2, 3)]
+
+            def poll(self, _index):
+                return self.reading
+
+        class CompanionSpy:
+            def __init__(self):
+                self.calls = []
+
+            def switch_camera(self, camera_id, mode):
+                self.calls.append((camera_id, mode))
+                return "17/1/1"
+
+            def stop(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            joystick = Joystick()
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            spy = CompanionSpy()
+            window.companion_monitor = spy
+            try:
+                window._poll()
+                joystick.reading = ([0.0, 0.0], [True, False, False])
+                window._poll()
+                self.assertEqual(spy.calls, [(profile.cameras[0].id, "cut")])
+                self.assertEqual(window.router.selected_id, profile.cameras[0].id)
+                joystick.reading = ([0.0, 0.0], [False, False, False])
+                window._poll()
+                joystick.reading = ([0.0, 0.0], [False, True, False])
+                window._poll()
+                self.assertEqual(window.profile.switch_mode, "transition")
+                self.assertIn("TRANS", window.switch_mode_button.text())
+                joystick.reading = ([0.0, 0.0], [False, False, False])
+                window._poll()
+                joystick.reading = ([0.0, 0.0], [True, False, False])
+                window._poll()
+                self.assertEqual(spy.calls[-1], (profile.cameras[0].id, "transition"))
+                self.assertEqual(load_profile(path).switch_mode, "transition")
+            finally:
+                window.close()
 
 
 if __name__ == "__main__":

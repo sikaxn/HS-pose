@@ -17,6 +17,10 @@ AXIS_BINDINGS = (
 )
 
 BUTTON_GROUPS = (
+    ("Production switching", (
+        ("trigger_switch_button", "Trigger · switch selected camera"),
+        ("switch_mode_button", "Toggle CUT / TRANSITION mode"),
+    )),
     ("Camera selection", (
         ("wheel_previous_drive_button", "Orange wheel up · Drive mode"),
         ("wheel_next_drive_button", "Orange wheel down · Drive mode"),

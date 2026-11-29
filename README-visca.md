@@ -46,6 +46,7 @@ The app recognizes this stick and maps the mini-stick vertical axis to zoom and 
 
 | Physical control | Action |
 | --- | --- |
+| Trigger | Switch the selected camera to program using the displayed CUT / TRANS mode |
 | Mini-stick up/down | Zoom in/out |
 | Mini-stick press (button 26) | Full wide zoom |
 | Z twist | PTZ speed |
@@ -74,9 +75,16 @@ AI needs a person in the RTSP preview. Cameras without a preview still support m
 
 ## Bitfocus Companion
 
-Open **Companion** in the toolbar, enable it, and set Companion's HTTP address (for example `http://127.0.0.1:8000`). Enter Companion variable references for **Program**, **Preview**, and **AUX / monitor**, such as `$(atem:pgm1_input_id)` or `$(custom:preview)`. In the **Shared source values and routing** tab, enter the exact values that identify each camera. Comma-separated aliases allow several values per camera. If Companion exposes separate per-camera tally flags, use the **Per-camera tally flags** tab. Each Program, Preview, or Monitor flag has its own variable and accepted values, such as `$(vmix:input_3_mix_1_tally_program)` and `true, 1, on`. The preview badges show **PGM**, **PVW**, and **MON** when values match. Unknown or disconnected values clear the affected badges; camera control continues.
+Open **Companion** in the toolbar, enable it, and set Companion's HTTP address (for example `http://127.0.0.1:8000`). Enter Companion variable references for **Program**, **Preview**, and **AUX / monitor**, such as `$(atem:pgm1_input_id)` or `$(custom:preview)`. In the **Shared source values** tab, enter the exact values that identify each camera. Comma-separated aliases allow several values per camera. If Companion exposes separate per-camera tally flags, use the **Per-camera tally flags** tab. Each Program, Preview, or Monitor flag has its own variable and accepted values, such as `$(vmix:input_3_mix_1_tally_program)` and `true, 1, on`. The preview badges show **PGM**, **PVW**, and **MON** when values match. Unknown or disconnected values clear the affected badges; camera control continues.
 
-You can optionally assign each camera a Companion button location in `page/row/column` form. In **single operator** mode, selecting a camera presses its configured **Preview button**. In **split operator** mode, selection presses its **AUX button**. A blank location disables that route. Tally changes do not reassign the joystick. Companion can deliberately select a camera through the HS-pose HTTP API. This works with any switcher for which Companion exposes variables and actions. The integration uses [Companion's HTTP Remote Control](https://companion.free/user-guide/v5.1/remote-control/http-remote-control/) endpoints.
+In the **Camera commands** tab, assign each camera's **Preview**, **Program direct cut**, and **Program transition** Companion buttons in `page/row/column` form. Select a camera and press the **trigger** or **TAKE** to put it on program. The **MODE: CUT / MODE: TRANS** button changes how the trigger and TAKE behave; map a physical mode button with **Map controller…** if desired. **TO PREVIEW** explicitly sends the selected camera to preview. In **single operator** mode, selecting a camera also presses its Preview button. In **split operator** mode, selection presses its AUX button instead. A blank location disables that route. Tally changes do not reassign the joystick. Companion can deliberately select a camera through the HS-pose HTTP API. This works with any switcher for which Companion exposes variables and actions. The integration uses [Companion's HTTP Remote Control](https://companion.free/user-guide/v5.1/remote-control/http-remote-control/) endpoints.
+
+On this Windows setup, Companion page **17 (HS-Pose)** is configured for the two vMix inputs. The ignored local profile maps Camera 1 (`10.0.0.181`) to vMix input 3 and Camera 2 (`10.0.0.177`) to input 4, including their program and preview tally flags. The transition buttons use a 1000 ms Fade.
+
+| Camera | Preview | Program cut | Program transition |
+| --- | --- | --- | --- |
+| Camera 1 / vMix input 3 | `17/0/1` | `17/1/1` | `17/2/1` |
+| Camera 2 / vMix input 4 | `17/0/2` | `17/1/2` | `17/2/2` |
 
 For a Companion button that selects a camera in HS-pose, enable the HS-pose HTTP API and configure a POST request to `/api/v1/cameras/select` with JSON body `{"camera_id":"YOUR_CAMERA_ID"}`. Companion's [generic HTTP module](https://github.com/bitfocus/companion-module-generic-http/blob/master/companion/HELP.md) can send it. Find camera IDs with `GET /api/v1/cameras`. Include the bearer token if the API is exposed on the LAN.
 

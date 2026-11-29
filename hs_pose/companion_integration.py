@@ -37,6 +37,8 @@ class CompanionConfig:
     individual_variables: dict[str, dict[str, str]] = field(default_factory=dict)
     individual_values: dict[str, dict[str, list[str]]] = field(default_factory=dict)
     preview_actions: dict[str, str] = field(default_factory=dict)
+    program_cut_actions: dict[str, str] = field(default_factory=dict)
+    program_transition_actions: dict[str, str] = field(default_factory=dict)
     monitor_actions: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -117,6 +119,8 @@ class CompanionConfig:
             individual_variables=individual,
             individual_values=individual_values,
             preview_actions=actions("preview_actions"),
+            program_cut_actions=actions("program_cut_actions"),
+            program_transition_actions=actions("program_transition_actions"),
             monitor_actions=actions("monitor_actions"),
         )
 
@@ -289,6 +293,35 @@ class CompanionMonitor:
             with self._lock:
                 self._action_error = "Companion action queue is full."
                 self._error = self._action_error
+
+    def switch_camera(self, camera_id: str, mode: str) -> str:
+        """Queue an explicitly mapped program switch for one camera."""
+        if mode not in ("cut", "transition"):
+            raise ValueError("Switch mode must be cut or transition.")
+        locations = (
+            self.config.program_cut_actions if mode == "cut"
+            else self.config.program_transition_actions
+        )
+        return self._queue_required(camera_id, mode, locations)
+
+    def preview_camera(self, camera_id: str) -> str:
+        """Queue the camera's explicit Companion preview button."""
+        return self._queue_required(camera_id, "preview", self.config.preview_actions)
+
+    def _queue_required(self, camera_id: str, action: str, locations: dict[str, str]) -> str:
+        if not self.config.enabled:
+            raise ValueError("Enable Companion integration before switching cameras.")
+        location = locations.get(camera_id)
+        if not location:
+            raise ValueError(f"Set the Companion {action} button for this camera.")
+        try:
+            self._actions.put_nowait(location)
+        except queue.Full as exc:
+            with self._lock:
+                self._action_error = "Companion action queue is full."
+                self._error = self._action_error
+            raise RuntimeError(self._action_error) from exc
+        return location
 
     def snapshot(self) -> dict:
         with self._lock:

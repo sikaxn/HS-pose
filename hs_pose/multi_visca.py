@@ -85,6 +85,8 @@ class JoystickMapping:
     target_next_button: int = -1
     target_confirm_button: int = -1
     tracking_release_button: int = -1
+    trigger_switch_button: int = -1
+    switch_mode_button: int = -1
     autofocus_toggle_button: int = -1
     iris_close_button: int = -1
     iris_open_button: int = -1
@@ -145,6 +147,8 @@ class JoystickMapping:
             target_next_button=index("target_next_button", -1, 127),
             target_confirm_button=index("target_confirm_button", -1, 127),
             tracking_release_button=index("tracking_release_button", -1, 127),
+            trigger_switch_button=index("trigger_switch_button", -1, 127),
+            switch_mode_button=index("switch_mode_button", -1, 127),
             autofocus_toggle_button=index("autofocus_toggle_button", -1, 127),
             iris_close_button=index("iris_close_button", -1, 127),
             iris_open_button=index("iris_open_button", -1, 127),
@@ -196,6 +200,7 @@ def farmstick_mapping(base: JoystickMapping | None = None) -> JoystickMapping:
             "focus_far_button": 36,
             "focus_near_drive_button": 28,
             "focus_far_drive_button": 29,
+            "trigger_switch_button": 0,
         }
     )
 
@@ -217,6 +222,7 @@ class ControllerProfile:
     api_port: int = 8765
     api_token: str = ""
     companion: CompanionConfig = field(default_factory=CompanionConfig)
+    switch_mode: str = "cut"
 
 
 def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
@@ -305,6 +311,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
             "focus_near_button", "focus_far_button",
             "iris_close_drive_button", "iris_open_drive_button",
             "focus_near_drive_button", "focus_far_drive_button",
+            "trigger_switch_button",
         ):
             mapping_data.setdefault(key, getattr(preset, key))
 
@@ -334,6 +341,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         api_port=speed("api_port", 8765, 1, 65535),
         api_token=str(data.get("api_token") or ""),
         companion=CompanionConfig.from_dict(data.get("companion", {})),
+        switch_mode=data.get("switch_mode") if data.get("switch_mode") in ("cut", "transition") else "cut",
     )
 
 
@@ -354,6 +362,7 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "api_port": profile.api_port,
         "api_token": profile.api_token,
         "companion": asdict(profile.companion),
+        "switch_mode": profile.switch_mode,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name = None
