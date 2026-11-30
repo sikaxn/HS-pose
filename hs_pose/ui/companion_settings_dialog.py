@@ -19,6 +19,8 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         self.setWindowTitle("Companion integration")
         self.resize(1180, 680)
         self.config_result: CompanionConfig | None = None
+        self._initial_config = config
+        self._camera_ids = [camera.id for camera in cameras]
         self._camera_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         self._command_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         self._flag_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
@@ -86,6 +88,7 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
                 edits[group] = edit
             self._camera_rows[camera.id] = edits
         tabs.addTab(table, "Shared source values")
+        self.matches_table = table
 
         commands = QtWidgets.QTableWidget(len(cameras), 5)
         commands.setHorizontalHeaderLabels((
@@ -112,6 +115,7 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
                 edits[key] = edit
             self._command_rows[camera.id] = edits
         tabs.addTab(commands, "Camera commands")
+        self.commands_table = commands
 
         flags = QtWidgets.QTableWidget(len(cameras), 7)
         flags.setHorizontalHeaderLabels((
@@ -143,6 +147,7 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
                 edits[f"{group}_values"] = accepted
             self._flag_rows[camera.id] = edits
         tabs.addTab(flags, "Per-camera tally flags")
+        self.flags_table = flags
         layout.addWidget(tabs, 1)
         hint = QtWidgets.QLabel(
             "Matching is exact after trimming spaces. Unmatched sources are valid. "
@@ -157,6 +162,90 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         actions.accepted.connect(self._save)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
+
+    def sync_cameras(self, cameras: list[tuple[str, str]]) -> None:
+        """Reflect camera edits made elsewhere in Options without losing field edits."""
+        values = {
+            "matches": {
+                camera_id: {key: edit.text() for key, edit in edits.items()}
+                for camera_id, edits in self._camera_rows.items()
+            },
+            "commands": {
+                camera_id: {key: edit.text() for key, edit in edits.items()}
+                for camera_id, edits in self._command_rows.items()
+            },
+            "flags": {
+                camera_id: {key: edit.text() for key, edit in edits.items()}
+                for camera_id, edits in self._flag_rows.items()
+            },
+        }
+        if cameras == [
+            (camera_id, self.matches_table.item(row, 0).text())
+            for row, camera_id in enumerate(self._camera_ids)
+        ]:
+            return
+        self._camera_ids = [camera_id for camera_id, _name in cameras]
+        self._camera_rows.clear()
+        self._command_rows.clear()
+        self._flag_rows.clear()
+        for table in (self.matches_table, self.commands_table, self.flags_table):
+            table.setRowCount(0)
+            table.setRowCount(len(cameras))
+
+        config = self._initial_config
+        for row, (camera_id, name) in enumerate(cameras):
+            for table in (self.matches_table, self.commands_table, self.flags_table):
+                item = QtWidgets.QTableWidgetItem(name)
+                item.setFlags(item.flags() & ~QtCore.Qt.ItemIsEditable)
+                table.setItem(row, 0, item)
+
+            match_edits = {}
+            for column, group in enumerate(("program", "preview", "monitor"), 1):
+                default = ", ".join(config.matches.get(camera_id, {}).get(group, [str(row + 1), name]))
+                edit = QtWidgets.QLineEdit(values["matches"].get(camera_id, {}).get(group, default))
+                edit.setToolTip("Exact values accepted from this variable, separated by commas")
+                self.matches_table.setCellWidget(row, column, edit)
+                match_edits[group] = edit
+            self._camera_rows[camera_id] = match_edits
+
+            command_edits = {}
+            for column, key, locations in (
+                (1, "preview_action", config.preview_actions),
+                (2, "program_cut_action", config.program_cut_actions),
+                (3, "program_transition_action", config.program_transition_actions),
+                (4, "monitor_action", config.monitor_actions),
+            ):
+                edit = QtWidgets.QLineEdit(
+                    values["commands"].get(camera_id, {}).get(key, locations.get(camera_id, ""))
+                )
+                edit.setPlaceholderText("17/1/1")
+                edit.setToolTip("Companion page/row/column button location")
+                self.commands_table.setCellWidget(row, column, edit)
+                command_edits[key] = edit
+            self._command_rows[camera_id] = command_edits
+
+            flag_edits = {}
+            for group, variable_column, values_column in (
+                ("program", 1, 2), ("preview", 3, 4), ("monitor", 5, 6),
+            ):
+                reference_key = f"{group}_variable"
+                reference_default = config.individual_variables.get(camera_id, {}).get(group, "")
+                reference = QtWidgets.QLineEdit(
+                    values["flags"].get(camera_id, {}).get(reference_key, reference_default)
+                )
+                reference.setPlaceholderText("$(connection:input_tally)")
+                self.flags_table.setCellWidget(row, variable_column, reference)
+                flag_edits[reference_key] = reference
+                accepted_key = f"{group}_values"
+                accepted_default = ", ".join(
+                    config.individual_values.get(camera_id, {}).get(group, ["true", "1", "on"])
+                )
+                accepted = QtWidgets.QLineEdit(
+                    values["flags"].get(camera_id, {}).get(accepted_key, accepted_default)
+                )
+                self.flags_table.setCellWidget(row, values_column, accepted)
+                flag_edits[accepted_key] = accepted
+            self._flag_rows[camera_id] = flag_edits
 
     def _save(self) -> None:
         url = self.base_url.text().strip().rstrip("/")

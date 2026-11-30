@@ -29,6 +29,8 @@ def default_profile_path() -> Path:
 
 
 PROFILE_PATH = default_profile_path()
+PRESET_SLOTS = ("A", "B", "C", "D")
+MAX_VISCA_PRESET = 100
 
 LEGACY_BUTTON_FIELDS = {
     "wheel_previous": ("wheel_previous_drive_button", "wheel_previous_work_button"),
@@ -58,6 +60,8 @@ LEGACY_BUTTON_FIELDS = {
     "focus_far": ("focus_far_button", "focus_far_drive_button"),
     "pan_left": (), "pan_right": (), "tilt_up": (), "tilt_down": (),
     "speed_faster": (), "speed_slower": (),
+    "preset_a": (), "preset_b": (), "preset_c": (), "preset_d": (),
+    "preset_save": (), "preset_clear": (),
 }
 
 DEFAULT_KEYBOARD_SHORTCUTS = {
@@ -329,6 +333,7 @@ class ControllerProfile:
     show_sidebar: bool = True
     show_controls: bool = True
     show_empty_cameras: bool = False
+    preview_logging_enabled: bool = False
     api_enabled: bool = False
     api_host: str = "127.0.0.1"
     api_port: int = 8765
@@ -336,6 +341,14 @@ class ControllerProfile:
     companion: CompanionConfig = field(default_factory=CompanionConfig)
     switch_mode: str = "cut"
     tracking: TrackingSettings = field(default_factory=TrackingSettings)
+    home_method: str = "visca_home"
+    home_preset: int = 1
+    preset_slots: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def preset_number(self, camera_id: str, slot: str) -> int:
+        if slot not in PRESET_SLOTS:
+            raise ValueError(f"Unknown preset slot: {slot}")
+        return self.preset_slots.get(camera_id, {}).get(slot, PRESET_SLOTS.index(slot) + 1)
 
 
 def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
@@ -444,6 +457,23 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
     selected = data.get("selected_camera_id")
     if selected not in ids:
         selected = cameras[0].id if cameras else None
+    raw_preset_slots = data.get("preset_slots", {})
+    preset_slots: dict[str, dict[str, int]] = {}
+    if isinstance(raw_preset_slots, dict):
+        for camera_id, slots in raw_preset_slots.items():
+            if camera_id not in ids or not isinstance(slots, dict):
+                continue
+            cleaned = {}
+            for slot in PRESET_SLOTS:
+                try:
+                    number = int(slots[slot])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if 1 <= number <= MAX_VISCA_PRESET:
+                    cleaned[slot] = number
+            if cleaned:
+                preset_slots[camera_id] = cleaned
+
     return ControllerProfile(
         cameras=cameras,
         selected_camera_id=selected,
@@ -455,6 +485,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         show_sidebar=bool(data.get("show_sidebar", True)),
         show_controls=bool(data.get("show_controls", True)),
         show_empty_cameras=bool(data.get("show_empty_cameras", False)),
+        preview_logging_enabled=bool(data.get("preview_logging_enabled", False)),
         api_enabled=bool(data.get("api_enabled", False)),
         api_host=str(data.get("api_host", "127.0.0.1"))
         if data.get("api_host") in ("127.0.0.1", "0.0.0.0") else "127.0.0.1",
@@ -463,6 +494,9 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         companion=CompanionConfig.from_dict(data.get("companion", {})),
         switch_mode=data.get("switch_mode") if data.get("switch_mode") in ("cut", "transition") else "cut",
         tracking=TrackingSettings.from_dict(data.get("tracking", {})),
+        home_method=data.get("home_method") if data.get("home_method") in ("visca_home", "preset") else "visca_home",
+        home_preset=speed("home_preset", 1, 1, MAX_VISCA_PRESET),
+        preset_slots=preset_slots,
     )
 
 
@@ -478,6 +512,7 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "show_sidebar": profile.show_sidebar,
         "show_controls": profile.show_controls,
         "show_empty_cameras": profile.show_empty_cameras,
+        "preview_logging_enabled": profile.preview_logging_enabled,
         "api_enabled": profile.api_enabled,
         "api_host": profile.api_host,
         "api_port": profile.api_port,
@@ -485,6 +520,9 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "companion": asdict(profile.companion),
         "switch_mode": profile.switch_mode,
         "tracking": asdict(profile.tracking),
+        "home_method": profile.home_method,
+        "home_preset": profile.home_preset,
+        "preset_slots": profile.preset_slots,
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name = None

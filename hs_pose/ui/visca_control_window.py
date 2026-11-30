@@ -8,16 +8,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 import time
 from typing import Callable
-from uuid import uuid4
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from hs_pose.joystick_input import JoystickDevice, JoystickInput
-from hs_pose.constants import DEFAULT_VISCA_PORT
 from hs_pose.focus_status_worker import FocusStatusWorker
 from hs_pose.multi_visca import (
     Camera, ControllerProfile, JoystickMapping, Motion, PROFILE_PATH, ViscaRouter,
-    LEGACY_BUTTON_FIELDS,
+    LEGACY_BUTTON_FIELDS, PRESET_SLOTS,
     button_down, farmstick_mapping, load_profile, motion_from_joystick, save_profile,
 )
 from hs_pose.command_dispatcher import CameraCommandDispatcher
@@ -26,9 +24,9 @@ from hs_pose.http_api import HttpApiServer
 from hs_pose.multi_camera_tracking import POSE_SKELETON, PoseModel, TrackingCoordinator
 from hs_pose.preview_worker import PreviewWorker
 from hs_pose.preview_diagnostics import PreviewDiagnostics
-from hs_pose.ui.api_settings_dialog import ApiSettingsDialog
-from hs_pose.ui.companion_settings_dialog import CompanionSettingsDialog
+from hs_pose.visca_over_ip import ViscaOverIpClient
 from hs_pose.ui.control_settings_dialog import ControlSettingsDialog, HOLD_ACTIONS
+from hs_pose.ui.dark_theme import apply_dark_theme
 
 
 MAX_CAMERAS = 4
@@ -43,35 +41,21 @@ class PreviewWidget(QtWidgets.QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self.setMinimumSize(280, 160)
+        self.setMinimumSize(200, 150)
         self._image = QtGui.QImage()
         self._message = "Select a camera to preview"
-        self._moving = False
         self._candidates: list[dict] = []
         self._selected_target_id: int | None = None
         self._tracked_target_id: int | None = None
-        self._tracking_status = ""
         self._show_skeleton = False
-        self._tally_flags: list[str] = []
 
     def set_tracking(self, state: dict | None) -> None:
         state = state or {}
         self._candidates = state.get("candidates", [])
         self._selected_target_id = state.get("selected_candidate_id")
         self._tracked_target_id = state.get("target_id")
-        self._tracking_status = state.get("status", "")
         self._show_skeleton = bool(state.get("show_skeleton", False))
         self.update()
-
-    def set_tally(self, flags: list[str]) -> None:
-        if flags != self._tally_flags:
-            self._tally_flags = flags
-            self.update()
-
-    def set_moving(self, moving: bool) -> None:
-        if self._moving != moving:
-            self._moving = moving
-            self.update()
 
     def set_frame(self, image: QtGui.QImage) -> None:
         self._image = image
@@ -107,14 +91,10 @@ class PreviewWidget(QtWidgets.QWidget):
             painter.setPen(QtGui.QColor("#dce5ed"))
             painter.drawText(self.rect().adjusted(18, 18, -18, -18),
                              QtCore.Qt.AlignCenter | QtCore.Qt.TextWordWrap, self._message)
-            self._paint_motion_badge(painter)
-            self._paint_tally(painter)
             return
         target = self._image_rect()
         painter.drawImage(target, self._image)
         self._paint_targets(painter, target)
-        self._paint_motion_badge(painter)
-        self._paint_tally(painter)
 
     def _image_rect(self) -> QtCore.QRect:
         if self._image.isNull():
@@ -127,6 +107,11 @@ class PreviewWidget(QtWidgets.QWidget):
         )
 
     def _paint_targets(self, painter: QtGui.QPainter, rect: QtCore.QRect) -> None:
+        painter.save()
+        target_font = painter.font()
+        target_font.setPointSize(11)
+        target_font.setBold(True)
+        painter.setFont(target_font)
         for candidate in self._candidates:
             x1, y1, x2, y2 = candidate["bbox"]
             target = QtCore.QRectF(
@@ -158,45 +143,11 @@ class PreviewWidget(QtWidgets.QWidget):
             ) else 2))
             painter.setBrush(QtCore.Qt.NoBrush)
             painter.drawRect(target)
-            painter.fillRect(QtCore.QRectF(target.left(), target.top(), 66, 22), QtGui.QColor(color))
+            painter.fillRect(QtCore.QRectF(target.left(), target.top(), 86, 30), QtGui.QColor(color))
             painter.setPen(QtGui.QColor("#15202b"))
-            painter.drawText(QtCore.QRectF(target.left() + 4, target.top(), 60, 22),
+            painter.drawText(QtCore.QRectF(target.left() + 5, target.top(), 80, 30),
                              QtCore.Qt.AlignVCenter, f"Person {target_id}")
-
-    def _paint_tally(self, painter: QtGui.QPainter) -> None:
-        if not self._tally_flags and self._tracking_status not in (
-            "tracking", "target lost", "manual control", "waiting for target",
-        ):
-            return
-        labels = self._tally_flags[:]
-        if self._tracking_status == "tracking":
-            labels.append("TRACKING")
-        elif self._tracking_status == "target lost":
-            labels.append("TARGET LOST")
-        elif self._tracking_status == "manual control":
-            labels.append("AI PAUSED")
-        elif self._tracking_status == "waiting for target":
-            labels.append("TARGET WAIT")
-        x = self.width() - 10
-        for label in reversed(labels):
-            width = 104 if len(label) > 4 else 52
-            x -= width
-            color = "#9f2727" if label == "PGM" else (
-                "#286645" if label in ("PVW", "TRACKING") else "#6b5220"
-            )
-            painter.fillRect(x, 10, width - 4, 25, QtGui.QColor(color))
-            painter.setPen(QtGui.QColor("white"))
-            painter.drawText(QtCore.QRect(x, 10, width - 4, 25), QtCore.Qt.AlignCenter, label)
-
-    def _paint_motion_badge(self, painter: QtGui.QPainter) -> None:
-        if not self._moving:
-            return
-        painter.setPen(QtCore.Qt.NoPen)
-        painter.setBrush(QtGui.QColor("#aa3825"))
-        painter.drawRoundedRect(10, 10, 94, 26, 4, 4)
-        painter.setPen(QtGui.QColor("#ffffff"))
-        painter.drawText(QtCore.QRect(10, 10, 94, 26), QtCore.Qt.AlignCenter, "MOVING")
-
+        painter.restore()
 
 class CameraPreviewTile(QtWidgets.QFrame):
     selected = QtCore.pyqtSignal(str)
@@ -217,36 +168,71 @@ class CameraPreviewTile(QtWidgets.QFrame):
         header = QtWidgets.QHBoxLayout()
         self.title_button = QtWidgets.QPushButton()
         self.title_button.setFlat(True)
-        self.title_button.setStyleSheet("text-align: left; font-weight: bold;")
+        self.title_button.setMinimumHeight(46)
+        self.title_button.setStyleSheet("text-align: left; font-weight: bold; font-size: 12pt;")
         self.title_button.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed)
         self.af_label = QtWidgets.QLabel("AF ?")
-        self.af_label.setMinimumWidth(66)
+        self.af_label.setMinimumWidth(82)
+        self.af_label.setMinimumHeight(42)
         self.af_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.af_label.setStyleSheet("font-size: 13pt; font-weight: bold;")
         self.af_label.setToolTip("Autofocus state reported by the camera")
         self.iris_label = QtWidgets.QLabel("IRIS ?")
-        self.iris_label.setFixedWidth(112)
+        self.iris_label.setMinimumWidth(116)
+        self.iris_label.setMinimumHeight(42)
         self.iris_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.iris_label.setStyleSheet("font-size: 13pt; font-weight: bold;")
         self.iris_label.setToolTip("Iris control state reported by the camera")
         self.reconnect_button = QtWidgets.QPushButton("↻")
         self.reconnect_button.setToolTip("Reconnect this camera preview")
-        self.reconnect_button.setFixedWidth(34)
+        self.reconnect_button.setFixedSize(40, 40)
         self.stop_motion_button = QtWidgets.QPushButton("■")
         self.stop_motion_button.setToolTip("Stop motion on this camera")
-        self.stop_motion_button.setFixedWidth(34)
-        self.stop_motion_button.setStyleSheet("color: #aa3825; font-weight: bold;")
+        self.stop_motion_button.setFixedSize(40, 40)
+        self.stop_motion_button.setStyleSheet("color: #f06c57; font-weight: bold; font-size: 14pt;")
         header.addWidget(self.title_button, 1)
-        header.addWidget(self.af_label)
-        header.addWidget(self.iris_label)
         header.addWidget(self.stop_motion_button)
         header.addWidget(self.reconnect_button)
         layout.addLayout(header)
 
         self.preview_widget = PreviewWidget()
         layout.addWidget(self.preview_widget, 1)
+
+        self.selection_label = QtWidgets.QLabel("STANDBY")
+        self.selection_label.setAlignment(QtCore.Qt.AlignCenter)
+        self.selection_label.setMinimumHeight(38)
+        layout.addWidget(self.selection_label)
+
+        status_row = QtWidgets.QHBoxLayout()
+        status_row.addWidget(self.af_label, 1)
+        status_row.addWidget(self.iris_label, 1)
+        layout.addLayout(status_row)
+
+        flags_row = QtWidgets.QHBoxLayout()
+        flags_row.setSpacing(4)
+        self.motion_label = QtWidgets.QLabel()
+        self.tally_labels = {name: QtWidgets.QLabel(name) for name in ("PGM", "PVW", "MON")}
+        for badge in (self.motion_label, *self.tally_labels.values()):
+            badge.setAlignment(QtCore.Qt.AlignCenter)
+            badge.setMinimumHeight(38)
+            flags_row.addWidget(badge, 1)
+        layout.addLayout(flags_row)
+        self._moving: bool | None = None
+        self._tally_flags: set[str] | None = None
+        self.set_moving(False)
+        self.set_tally([])
+
         self.status_label = QtWidgets.QLabel()
         self.status_label.setWordWrap(True)
+        self.status_label.setMinimumHeight(27)
+        self.status_label.setStyleSheet("color: #E4EBF3; font-weight: bold; font-size: 11pt;")
         layout.addWidget(self.status_label)
         self.tracking_label = QtWidgets.QLabel("AI off")
+        self.tracking_label.setMinimumHeight(30)
+        self.tracking_label.setStyleSheet(
+            "background: #3B4653; color: white; border-radius: 3px; "
+            "padding: 4px 8px; font-weight: bold; font-size: 11pt;"
+        )
         layout.addWidget(self.tracking_label)
 
         self.title_button.clicked.connect(self._emit_selected)
@@ -260,10 +246,11 @@ class CameraPreviewTile(QtWidgets.QFrame):
     def set_camera(self, camera: Camera | None) -> None:
         previous_id = self.camera_id
         self.camera_id = camera.id if camera else None
-        self.title_button.setText(
+        self._camera_title = (
             f"{self.slot + 1}  {camera.name}" if camera
             else f"{self.slot + 1}  Camera not configured"
         )
+        self.title_button.setText(self._camera_title)
         self.title_button.setToolTip(f"{camera.name} · {camera.host}" if camera else "")
         self.title_button.setEnabled(camera is not None)
         self.reconnect_button.setEnabled(camera is not None and bool(camera.rtsp_url))
@@ -276,58 +263,96 @@ class CameraPreviewTile(QtWidgets.QFrame):
             self.status_label.setText(message if camera else "Empty slot")
             self.set_af_mode(None)
             self.set_exposure_mode(None)
-            self.preview_widget.set_moving(False)
+            self.set_moving(False)
             self.preview_widget.set_tracking(None)
-            self.preview_widget.set_tally([])
+            self.set_tally([])
 
     def set_af_mode(self, mode: str | None) -> None:
         if mode == "Auto":
             self.af_label.setText("AF ON")
-            self.af_label.setStyleSheet("background: #145d40; color: white; border-radius: 3px; padding: 3px;")
+            self.af_label.setStyleSheet("background: #187E58; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;")
         elif mode == "Manual":
             self.af_label.setText("AF OFF")
-            self.af_label.setStyleSheet("background: #8a431b; color: white; border-radius: 3px; padding: 3px;")
+            self.af_label.setStyleSheet("background: #AD5621; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;")
         else:
             self.af_label.setText("AF ?")
-            self.af_label.setStyleSheet("background: #4c5863; color: white; border-radius: 3px; padding: 3px;")
+            self.af_label.setStyleSheet("background: #52606D; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;")
 
     def set_exposure_mode(self, mode: str | None) -> None:
         if mode in ("Full Auto", "Shutter Priority"):
             self.iris_label.setText("IRIS AUTO")
-            color = "#145d40"
+            color = "#187E58"
             detail = "Iris is automatic."
         elif mode in ("Manual", "Iris Priority"):
             self.iris_label.setText("IRIS MANUAL")
-            color = "#8a431b"
+            color = "#AD5621"
             detail = "Iris is manually controlled."
         else:
             self.iris_label.setText("IRIS ?")
-            color = "#4c5863"
+            color = "#52606D"
             detail = "Iris control cannot be determined from this exposure mode."
         self.iris_label.setStyleSheet(
-            f"background: {color}; color: white; border-radius: 3px; padding: 3px;"
+            f"background: {color}; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;"
         )
         self.iris_label.setToolTip(
             f"Exposure mode: {mode or 'unavailable'}. {detail}"
         )
 
     def set_selection_state(self, active: bool, pending: bool) -> None:
-        title = self.title_button.text().removeprefix("● ACTIVE  ").removeprefix("○ NEXT  ")
         if pending:
             self.setStyleSheet(
-                "QFrame#cameraPreviewTile { border: 3px solid #f4a340; border-radius: 5px; }"
+                "QFrame#cameraPreviewTile { border: 4px solid #f4a340; border-radius: 5px; }"
             )
-            self.title_button.setText("○ NEXT  " + title)
+            label, color = f"NEXT CAMERA {self.slot + 1}", "#8A5D16"
         elif active:
             self.setStyleSheet(
-                "QFrame#cameraPreviewTile { border: 3px solid #27a8ff; border-radius: 5px; }"
+                "QFrame#cameraPreviewTile { border: 4px solid #27a8ff; border-radius: 5px; }"
             )
-            self.title_button.setText("● ACTIVE  " + title)
+            label, color = f"ACTIVE CAMERA {self.slot + 1}", "#195B91"
         else:
             self.setStyleSheet(
                 "QFrame#cameraPreviewTile { border: 2px solid #65717c; border-radius: 5px; }"
             )
-            self.title_button.setText(title)
+            label, color = (
+                (f"CAMERA {self.slot + 1} · STANDBY", "#3B4653") if self.camera_id else
+                (f"CAMERA {self.slot + 1} · UNUSED", "#3B4653")
+            )
+        self.title_button.setText(self._camera_title)
+        if self.selection_label.text() != label:
+            self.selection_label.setText(label)
+        if self.selection_label.property("statusColor") != color:
+            self.selection_label.setProperty("statusColor", color)
+            self.selection_label.setStyleSheet(
+                f"background: {color}; color: white; font-weight: bold; "
+                "font-size: 12pt; border-radius: 3px; padding: 4px;"
+            )
+
+    def set_moving(self, moving: bool) -> None:
+        if self._moving == moving:
+            return
+        self._moving = moving
+        self.motion_label.setText("MOVING" if moving else "STILL")
+        color = "#A43A38" if moving else "#3B4653"
+        self.motion_label.setStyleSheet(
+            f"background: {color}; color: white; font-weight: bold; "
+            "font-size: 11pt; border-radius: 3px;"
+        )
+
+    def set_tally(self, flags: list[str]) -> None:
+        visible = set(flags)
+        if self._tally_flags == visible:
+            return
+        self._tally_flags = visible
+        colors = {"PGM": "#B52D33", "PVW": "#187E58", "MON": "#8A5D16"}
+        for name, badge in self.tally_labels.items():
+            active = name in visible
+            background = colors[name] if active else "#2C3037"
+            foreground = "white" if active else "#B1BBC6"
+            badge.setStyleSheet(
+                f"background: {background}; color: {foreground}; font-weight: bold; "
+                "font-size: 11pt; border-radius: 3px;"
+            )
+            badge.setToolTip(f"{name} tally {'active' if active else 'inactive'}")
 
     def _emit_selected(self) -> None:
         if self.camera_id:
@@ -350,64 +375,6 @@ class CameraPreviewTile(QtWidgets.QFrame):
             self.target_clicked.emit(self.camera_id, x, y)
 
 
-class CameraDialog(QtWidgets.QDialog):
-    def __init__(self, parent: QtWidgets.QWidget, camera: Camera | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Edit camera" if camera else "Add camera")
-        self.setMinimumWidth(520)
-        self.camera_id = camera.id if camera else uuid4().hex
-        self.camera: Camera | None = None
-
-        form = QtWidgets.QFormLayout(self)
-        self.name_input = QtWidgets.QLineEdit(camera.name if camera else "")
-        self.name_input.setPlaceholderText("e.g. Stage left")
-        self.host_input = QtWidgets.QLineEdit(camera.host if camera else "")
-        self.host_input.setPlaceholderText("192.168.1.100")
-        self.port_input = QtWidgets.QSpinBox()
-        self.port_input.setRange(1, 65535)
-        self.port_input.setValue(camera.port if camera else DEFAULT_VISCA_PORT)
-        self.rtsp_input = QtWidgets.QLineEdit(camera.rtsp_url if camera else "")
-        self.rtsp_input.setPlaceholderText("rtsp://192.168.1.100:554/live/av0")
-        self._suggested_rtsp = ""
-        if camera is None:
-            self.host_input.textChanged.connect(self._suggest_rtsp_url)
-        form.addRow("Name", self.name_input)
-        form.addRow("IPv4 address", self.host_input)
-        form.addRow("VISCA UDP port", self.port_input)
-        form.addRow("Preview RTSP URL", self.rtsp_input)
-
-        help_text = QtWidgets.QLabel("Use the camera's actual RTSP path. All configured previews stay live.")
-        help_text.setWordWrap(True)
-        form.addRow(help_text)
-
-        buttons = QtWidgets.QDialogButtonBox(
-            QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel
-        )
-        buttons.accepted.connect(self._accept)
-        buttons.rejected.connect(self.reject)
-        form.addRow(buttons)
-
-    def _suggest_rtsp_url(self, host: str) -> None:
-        if self.rtsp_input.text() not in ("", self._suggested_rtsp):
-            return
-        self._suggested_rtsp = f"rtsp://{host.strip()}:554/live/av0" if host.strip() else ""
-        self.rtsp_input.setText(self._suggested_rtsp)
-
-    def _accept(self) -> None:
-        try:
-            self.camera = Camera(
-                id=self.camera_id,
-                name=self.name_input.text().strip(),
-                host=self.host_input.text().strip(),
-                port=self.port_input.value(),
-                rtsp_url=self.rtsp_input.text().strip(),
-            )
-        except ValueError as exc:
-            QtWidgets.QMessageBox.warning(self, "Invalid camera", str(exc))
-            return
-        self.accept()
-
-
 def _spin(minimum: int, maximum: int, value: int, tooltip: str = "") -> QtWidgets.QSpinBox:
     spin = QtWidgets.QSpinBox()
     spin.setRange(minimum, maximum)
@@ -427,8 +394,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         tracking_model_factory: Callable[[], object] = PoseModel,
     ) -> None:
         super().__init__()
+        apply_dark_theme(QtWidgets.QApplication.instance())
         self.setWindowTitle("VISCA Camera Control")
-        self.resize(1280, 900)
+        self.resize(1760, 960)
         self.profile_path = profile_path
         self.profile: ControllerProfile = load_profile(profile_path)
         self.router = router if isinstance(router, CameraCommandDispatcher) else CameraCommandDispatcher(router)
@@ -465,11 +433,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._preview_last_ui_fps: dict[str, float] = {}
         self._preview_diag_last_at: dict[str, float] = {}
         self._preview_diag_last_counts: dict[str, tuple[int, int]] = {}
-        try:
-            self.preview_diagnostics = PreviewDiagnostics(profile_path)
-            self.preview_diagnostics.record("app_started", camera_count=len(self.profile.cameras))
-        except OSError:
-            self.preview_diagnostics = None
+        self.preview_diagnostics: PreviewDiagnostics | None = None
+        if self.profile.preview_logging_enabled:
+            try:
+                self.preview_diagnostics = PreviewDiagnostics(profile_path)
+                self.preview_diagnostics.record("app_started", camera_count=len(self.profile.cameras))
+            except OSError:
+                self.profile.preview_logging_enabled = False
         self._pending_camera_id: str | None = None
         self._focus_workers: dict[str, FocusStatusWorker] = {}
         self._focus_tokens: dict[str, int] = {}
@@ -492,12 +462,20 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._pressed_keyboard: dict[int, str] = {}
         self._keyboard_hold_sequences: dict[str, str] = {}
         self._keyboard_speed_holds: set[str] = set()
+        self._preset_operation: str | None = None
+        self._preset_armed_camera_id: str | None = None
+        self._preset_hold_button: int | None = None
+        self._preset_hold_slot: str | None = None
+        self._preset_hold_started = 0.0
+        self._preset_notice = ""
+        self._preset_notice_until = 0.0
         self._preview_layout_signature: tuple | None = None
 
         self._build_ui()
         self._load_mapping()
         self._connect_signals()
         self._apply_view_preferences()
+        self._update_preset_prompt()
         self._remote_selection_sync = True
         try:
             self._refresh_camera_list(self.profile.selected_camera_id)
@@ -527,11 +505,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         toolbar.setMovable(False)
         toolbar.setToolButtonStyle(QtCore.Qt.ToolButtonTextOnly)
         view_menu = QtWidgets.QMenu(self)
-        self.sidebar_action = view_menu.addAction("Show sidebar")
-        self.controls_action = view_menu.addAction("Show buttons")
+        self.controls_action = view_menu.addAction("Show control palette")
         self.empty_cameras_action = view_menu.addAction("Show empty slots")
         for action, checked in (
-            (self.sidebar_action, self.profile.show_sidebar),
             (self.controls_action, self.profile.show_controls),
             (self.empty_cameras_action, self.profile.show_empty_cameras),
         ):
@@ -541,6 +517,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.mark_preview_glitch_action = view_menu.addAction(
             "Mark preview glitch (Ctrl+Shift+G)"
         )
+        self.mark_preview_glitch_action.setEnabled(self.preview_diagnostics is not None)
         self.open_preview_log_action = view_menu.addAction("Open preview log")
         view_button = QtWidgets.QToolButton()
         view_button.setText("View")
@@ -548,18 +525,14 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         view_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         toolbar.addWidget(view_button)
         toolbar.addSeparator()
-        self.map_controller_action = toolbar.addAction("Settings")
-        self.map_controller_action.setToolTip("Open controller, keyboard, tracking and display settings")
-        self.authority_action = toolbar.addAction("Keypad")
-        self.authority_action.setToolTip("Stop software motion and give the external PTZ keypad control")
-        self.authority_action.setCheckable(True)
-        self.api_settings_action = toolbar.addAction("HTTP API")
-        self.api_settings_action.setToolTip("Configure local or LAN control for Companion and other software")
-        self.ai_action = toolbar.addAction("AI tracking")
-        self.ai_action.setCheckable(True)
-        self.ai_action.setToolTip("Load the pose model and detect people in live previews")
-        self.companion_action = toolbar.addAction("Companion")
-        self.companion_action.setToolTip("Configure production tally and switcher button routing")
+        self.map_controller_action = toolbar.addAction("Options")
+        self.map_controller_action.setToolTip("Cameras, controller, presets, AI, Companion, API and display options")
+        self.log_button = QtWidgets.QPushButton()
+        self.log_button.setCheckable(True)
+        self.log_button.setChecked(self.preview_diagnostics is not None)
+        self.log_button.setToolTip("Toggle preview diagnostic logging and glitch capture")
+        toolbar.addWidget(self.log_button)
+        self._update_log_button()
         spacer = QtWidgets.QWidget()
         spacer.setSizePolicy(QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred)
         toolbar.addWidget(spacer)
@@ -581,34 +554,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
         outer = QtWidgets.QHBoxLayout(central)
 
-        self.camera_group = QtWidgets.QGroupBox("Cameras")
-        self.camera_group.setMinimumWidth(290)
-        self.camera_group.setMaximumWidth(340)
-        camera_layout = QtWidgets.QVBoxLayout(self.camera_group)
-        self.camera_list = QtWidgets.QListWidget()
-        self.camera_list.setAlternatingRowColors(True)
-        self.camera_list.setToolTip("Select the camera controlled by the joystick and manual buttons")
-        camera_layout.addWidget(self.camera_list, 1)
-
-        camera_buttons = QtWidgets.QHBoxLayout()
-        self.add_button = QtWidgets.QPushButton("Add")
-        self.edit_button = QtWidgets.QPushButton("Edit")
-        self.remove_button = QtWidgets.QPushButton("Remove")
-        for button in (self.add_button, self.edit_button, self.remove_button):
-            camera_buttons.addWidget(button)
-        camera_layout.addLayout(camera_buttons)
-        self.test_button = QtWidgets.QPushButton("Check selected camera")
-        camera_layout.addWidget(self.test_button)
-        camera_hint = QtWidgets.QLabel(
-            "Select a camera in this list or click its preview. Ctrl+1…4 also switches.\n"
-            "The highlighted camera receives new controls. Other cameras keep moving until stopped."
-        )
-        camera_hint.setWordWrap(True)
-        camera_layout.addWidget(camera_hint)
-        outer.addWidget(self.camera_group)
+        # The list remains an internal selection model. Camera management is in Options.
+        self.camera_list = QtWidgets.QListWidget(central)
+        self.camera_list.hide()
 
         right_side = QtWidgets.QWidget()
-        right_stack = QtWidgets.QVBoxLayout(right_side)
+        right_stack = QtWidgets.QHBoxLayout(right_side)
         right_stack.setContentsMargins(0, 0, 0, 0)
 
         preview_group = QtWidgets.QGroupBox("Live camera previews")
@@ -617,12 +568,26 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         preview_layout = QtWidgets.QVBoxLayout(preview_group)
         self.preview_layout = preview_layout
         preview_header = QtWidgets.QHBoxLayout()
-        grid_hint = QtWidgets.QLabel("Blue: selected · orange: queued")
+        self.ai_action = QtWidgets.QPushButton("AI OFF")
+        self.ai_action.setCheckable(True)
+        self.ai_action.setToolTip("Enable or disable person tracking")
+        preview_header.addWidget(self.ai_action)
+        self.authority_action = QtWidgets.QPushButton("KEYPAD OFF")
+        self.authority_action.setCheckable(True)
+        self.authority_action.setToolTip("Give the external PTZ keypad control")
+        preview_header.addWidget(self.authority_action)
+        grid_hint = QtWidgets.QLabel("Click a preview to select · blue: active · orange: queued")
         grid_hint.setWordWrap(True)
         grid_hint.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
         preview_header.addWidget(grid_hint, 1)
+        self.preset_banner = QtWidgets.QLabel()
+        self.preset_banner.setMinimumHeight(32)
+        self.preset_banner.setAlignment(QtCore.Qt.AlignCenter)
+        self.preset_banner.hide()
+        preview_header.addWidget(self.preset_banner)
         self.preview_selected_button = QtWidgets.QPushButton("PREVIEW")
         self.preview_selected_button.setToolTip("Press this camera's mapped Companion preview button")
+        self.preview_selected_button.setStyleSheet("background: #285B91; color: white; font-weight: bold;")
         preview_header.addWidget(self.preview_selected_button)
         self.switch_mode_button = QtWidgets.QPushButton()
         self.switch_mode_button.setCheckable(True)
@@ -631,13 +596,23 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         preview_header.addWidget(self.switch_mode_button)
         self.switch_current_button = QtWidgets.QPushButton("SWITCH CURRENT")
         self.switch_current_button.setToolTip("Switch the selected camera to program using the displayed mode")
+        self.switch_current_button.setStyleSheet("background: #285B91; color: white; font-weight: bold;")
         preview_header.addWidget(self.switch_current_button)
         self.stop_all_button = QtWidgets.QPushButton("STOP ALL")
         self.stop_all_button.setToolTip("Stop motion on every configured camera")
-        self.stop_all_button.setStyleSheet("color: #aa3825; font-weight: bold;")
+        self.stop_all_button.setStyleSheet("background: #A43A38; color: white; font-weight: bold;")
         preview_header.addWidget(self.stop_all_button)
+        for button in (
+            self.ai_action, self.authority_action, self.preview_selected_button,
+            self.switch_mode_button, self.switch_current_button, self.stop_all_button,
+        ):
+            button.setMinimumHeight(44)
+            header_font = button.font()
+            header_font.setPointSize(11)
+            header_font.setBold(True)
+            button.setFont(header_font)
         preview_layout.addLayout(preview_header)
-        self.empty_preview_label = QtWidgets.QLabel("Add a camera from the sidebar to start its preview.")
+        self.empty_preview_label = QtWidgets.QLabel("Add a camera in Options → Cameras to start its preview.")
         self.empty_preview_label.setAlignment(QtCore.Qt.AlignCenter)
         self.empty_preview_label.setWordWrap(True)
         preview_layout.addWidget(self.empty_preview_label, 1)
@@ -647,10 +622,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         for slot, tile in enumerate(self.preview_tiles):
             self.preview_grid.addWidget(tile, slot // 2, slot % 2)
         preview_layout.addLayout(self.preview_grid, 1)
-        right_stack.addWidget(preview_group, 4)
+        right_stack.addWidget(preview_group, 1)
 
         self.controls_scroll = QtWidgets.QScrollArea()
         self.controls_scroll.setWidgetResizable(True)
+        self.controls_scroll.setMinimumWidth(315)
+        self.controls_scroll.setMaximumWidth(390)
         self.controls_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.controls_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
         content = QtWidgets.QWidget()
@@ -684,26 +661,30 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         pad.addWidget(self.down_button, 2, 1)
         manual_layout.addLayout(pad)
 
-        actions = QtWidgets.QHBoxLayout()
+        actions = QtWidgets.QGridLayout()
         self.zoom_out_button = QtWidgets.QPushButton("Zoom −")
         self.zoom_in_button = QtWidgets.QPushButton("Zoom +")
         self.home_button = QtWidgets.QPushButton("Home")
         self.autofocus_button = QtWidgets.QPushButton("AF On / Off")
-        for button in (self.zoom_out_button, self.zoom_in_button, self.home_button, self.autofocus_button):
+        for index, button in enumerate((
+            self.zoom_out_button, self.zoom_in_button, self.home_button, self.autofocus_button,
+        )):
             button.setMinimumHeight(36)
-            actions.addWidget(button)
+            actions.addWidget(button, index // 2, index % 2)
         manual_layout.addLayout(actions)
 
-        lens_actions = QtWidgets.QHBoxLayout()
+        lens_actions = QtWidgets.QGridLayout()
         self.iris_close_button = QtWidgets.QPushButton("Iris −")
         self.iris_open_button = QtWidgets.QPushButton("Iris +")
         self.exposure_auto_button = QtWidgets.QPushButton("Auto exposure")
         self.focus_near_button = QtWidgets.QPushButton("Focus near")
         self.focus_far_button = QtWidgets.QPushButton("Focus far")
-        for button in (self.iris_close_button, self.iris_open_button, self.exposure_auto_button,
-                       self.focus_near_button, self.focus_far_button):
+        for index, button in enumerate((
+            self.iris_close_button, self.iris_open_button, self.exposure_auto_button,
+            self.focus_near_button, self.focus_far_button,
+        )):
             button.setMinimumHeight(36)
-            lens_actions.addWidget(button)
+            lens_actions.addWidget(button, index // 2, index % 2)
         manual_layout.addLayout(lens_actions)
 
         speed_row = QtWidgets.QFormLayout()
@@ -714,19 +695,44 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         manual_layout.addLayout(speed_row)
         right.addWidget(manual_group)
 
+        preset_group = QtWidgets.QGroupBox("Presets")
+        preset_layout = QtWidgets.QVBoxLayout(preset_group)
+        self.preset_prompt = QtWidgets.QLabel("Press A–D to recall a preset.")
+        self.preset_prompt.setWordWrap(True)
+        self.preset_prompt.setMinimumHeight(54)
+        preset_layout.addWidget(self.preset_prompt)
+        preset_grid = QtWidgets.QGridLayout()
+        self.preset_buttons: dict[str, QtWidgets.QPushButton] = {}
+        for index, slot in enumerate(("A", "B", "C", "D")):
+            button = QtWidgets.QPushButton(f"PRESET {slot}")
+            button.setMinimumHeight(40)
+            preset_grid.addWidget(button, index // 2, index % 2)
+            self.preset_buttons[slot] = button
+        preset_layout.addLayout(preset_grid)
+        preset_mode_row = QtWidgets.QHBoxLayout()
+        self.preset_save_button = QtWidgets.QPushButton("SAVE")
+        self.preset_clear_button = QtWidgets.QPushButton("CLEAR")
+        for button in (self.preset_save_button, self.preset_clear_button):
+            button.setMinimumHeight(36)
+            preset_mode_row.addWidget(button)
+        preset_layout.addLayout(preset_mode_row)
+        right.addWidget(preset_group)
+
         tracking_group = QtWidgets.QGroupBox("AI person tracking")
         tracking_layout = QtWidgets.QVBoxLayout(tracking_group)
-        tracking_buttons = QtWidgets.QHBoxLayout()
+        tracking_buttons = QtWidgets.QGridLayout()
         self.previous_target_button = QtWidgets.QPushButton("Previous person")
         self.next_target_button = QtWidgets.QPushButton("Next person")
         self.confirm_target_button = QtWidgets.QPushButton("Track selected")
         self.release_target_button = QtWidgets.QPushButton("Release tracking")
-        for button in (self.previous_target_button, self.next_target_button,
-                       self.confirm_target_button, self.release_target_button):
-            tracking_buttons.addWidget(button)
+        for index, button in enumerate((
+            self.previous_target_button, self.next_target_button,
+            self.confirm_target_button, self.release_target_button,
+        )):
+            tracking_buttons.addWidget(button, index // 2, index % 2)
         tracking_layout.addLayout(tracking_buttons)
 
-        tracking_options = QtWidgets.QHBoxLayout()
+        tracking_options = QtWidgets.QGridLayout()
         self.track_use_face = QtWidgets.QCheckBox("Use face")
         self.track_use_face.setChecked(self.profile.tracking.use_face)
         self.track_reset_face = QtWidgets.QPushButton("Reset face")
@@ -741,12 +747,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         )
         self.track_show_skeleton = QtWidgets.QCheckBox("Show skeleton")
         self.track_show_skeleton.setChecked(self.profile.tracking.show_skeleton)
-        for widget in (self.track_use_face, self.track_reset_face, self.track_use_zoom):
-            tracking_options.addWidget(widget)
-        tracking_options.addWidget(QtWidgets.QLabel("Anchor"))
-        tracking_options.addWidget(self.track_anchor_mode)
-        tracking_options.addWidget(self.track_show_skeleton)
-        tracking_options.addStretch(1)
+        tracking_options.addWidget(self.track_use_face, 0, 0)
+        tracking_options.addWidget(self.track_reset_face, 0, 1)
+        tracking_options.addWidget(self.track_use_zoom, 1, 0)
+        tracking_options.addWidget(self.track_show_skeleton, 1, 1)
+        tracking_options.addWidget(QtWidgets.QLabel("Anchor"), 2, 0)
+        tracking_options.addWidget(self.track_anchor_mode, 2, 1)
         tracking_layout.addLayout(tracking_options)
 
         sensitivity_row = QtWidgets.QHBoxLayout()
@@ -777,7 +783,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         joystick_layout.addWidget(self.mapping_summary)
         right.addWidget(joystick_group)
         right.addStretch()
-        right_stack.addWidget(self.controls_scroll, 2)
+        right_stack.addWidget(self.controls_scroll, 0)
         outer.addWidget(right_side, 1)
 
         self.statusBar().showMessage("Ready")
@@ -787,17 +793,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.mapping_summary.setText(
             f"Axes: pan {mapping.pan_axis}, tilt {mapping.tilt_axis}, "
             f"zoom {mapping.zoom_axis}, speed {mapping.speed_axis}. "
-            "Use Settings to learn up to five buttons per action and assign shortcuts."
+            "Use Options to learn up to five buttons per action and assign shortcuts."
         )
         if hasattr(self, "_shortcuts"):
             self._refresh_keyboard_shortcuts()
 
     def _connect_signals(self) -> None:
         self.camera_list.currentRowChanged.connect(self._select_camera)
-        self.add_button.clicked.connect(self._add_camera)
-        self.edit_button.clicked.connect(self._edit_camera)
-        self.remove_button.clicked.connect(self._remove_camera)
-        self.test_button.clicked.connect(self._test_camera)
         for tile in self.preview_tiles:
             tile.selected.connect(self._select_camera_by_id)
             tile.stop_requested.connect(self._stop_camera_by_id)
@@ -806,11 +808,10 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             tile.target_clicked.connect(self._choose_target_at)
         self.refresh_button.clicked.connect(self._refresh_devices)
         self.device_combo.currentIndexChanged.connect(self._device_changed)
-        self.map_controller_action.triggered.connect(self._open_mapping_dialog)
+        self.map_controller_action.triggered.connect(lambda: self._open_mapping_dialog())
+        self.log_button.toggled.connect(self._set_preview_logging)
         self.authority_action.toggled.connect(self._set_authority)
-        self.api_settings_action.triggered.connect(self._configure_api)
         self.ai_action.toggled.connect(self._toggle_ai)
-        self.companion_action.triggered.connect(self._configure_companion)
         self.mark_preview_glitch_action.triggered.connect(self._mark_preview_glitch)
         self.open_preview_log_action.triggered.connect(self._open_preview_log)
         self.preview_selected_button.clicked.connect(self._preview_current)
@@ -820,13 +821,17 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.next_target_button.clicked.connect(lambda: self._cycle_target(1))
         self.confirm_target_button.clicked.connect(self._confirm_target)
         self.release_target_button.clicked.connect(self._release_target)
+        for slot, button in self.preset_buttons.items():
+            button.clicked.connect(lambda _checked=False, slot=slot: self._activate_preset(slot))
+        self.preset_save_button.clicked.connect(lambda: self._set_preset_operation("save"))
+        self.preset_clear_button.clicked.connect(lambda: self._set_preset_operation("clear"))
         self.track_use_face.toggled.connect(self._tracking_options_changed)
         self.track_use_zoom.toggled.connect(self._tracking_options_changed)
         self.track_anchor_mode.currentIndexChanged.connect(self._tracking_options_changed)
         self.track_show_skeleton.toggled.connect(self._tracking_options_changed)
         self.track_sensitivity.valueChanged.connect(self._tracking_options_changed)
         self.track_reset_face.clicked.connect(self._reset_selected_face)
-        for action in (self.sidebar_action, self.controls_action, self.empty_cameras_action):
+        for action in (self.controls_action, self.empty_cameras_action):
             action.toggled.connect(self._view_changed)
 
         for button, direction in (
@@ -924,6 +929,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.switch_mode_button.setChecked(not self.switch_mode_button.isChecked())
         elif action == "preview_glitch":
             self._mark_preview_glitch()
+        elif action == "preset_save":
+            self._set_preset_operation("save")
+        elif action == "preset_clear":
+            self._set_preset_operation("clear")
+        elif action in ("preset_a", "preset_b", "preset_c", "preset_d"):
+            self._activate_preset(action[-1].upper())
 
     def _save_settings(self, *_args) -> None:
         self.profile.pan_speed = self.pan_speed.value()
@@ -953,35 +964,6 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.tracking.reset_face(camera_id)
             self.statusBar().showMessage("Face identity reset for the selected camera.")
 
-    def _configure_api(self) -> None:
-        dialog = ApiSettingsDialog(self.profile, self)
-        if dialog.exec_() != QtWidgets.QDialog.Accepted:
-            return
-        self._stop_api()
-        self.profile.api_enabled = dialog.enabled.isChecked()
-        self.profile.api_host = dialog.scope.currentData()
-        self.profile.api_port = dialog.port.value()
-        self.profile.api_token = dialog.token.text()
-        self._save_profile()
-        self._start_api()
-
-    def _configure_companion(self) -> None:
-        dialog = CompanionSettingsDialog(
-            self.profile.companion, self.profile.cameras,
-            self.companion_monitor.snapshot(), self,
-        )
-        if dialog.exec_() != QtWidgets.QDialog.Accepted or dialog.config_result is None:
-            return
-        self.companion_monitor.stop()
-        self.profile.companion = dialog.config_result
-        self.companion_monitor = CompanionMonitor(self.profile.companion)
-        self.companion_monitor.start()
-        self._save_profile()
-        if self._api_server is not None:
-            self._stop_api()
-            self._start_api()
-        self._update_integrations()
-
     def _set_switch_mode(self, transition: bool) -> None:
         self.profile.switch_mode = "transition" if transition else "cut"
         self._update_switch_ui()
@@ -993,12 +975,16 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.switch_mode_button.setChecked(transition)
         self.switch_mode_button.setText("MODE: TRANS" if transition else "MODE: CUT")
         self.switch_mode_button.setStyleSheet(
-            "font-weight: bold; color: #0c6547;" if transition else
-            "font-weight: bold; color: #a84220;"
+            "background: #187E58; color: white; font-weight: bold;" if transition else
+            "background: #A43A38; color: white; font-weight: bold;"
         )
         camera = self._current_camera()
         self.preview_selected_button.setEnabled(camera is not None)
         self.switch_current_button.setEnabled(camera is not None)
+        for button in self.preset_buttons.values():
+            button.setEnabled(camera is not None)
+        self.preset_save_button.setEnabled(camera is not None)
+        self.preset_clear_button.setEnabled(camera is not None)
         self.switch_current_button.setText(f"TAKE · {'TRANS' if transition else 'CUT'}")
         self.switch_current_button.setToolTip(
             f"Switch {camera.name} to program" if camera else "Select a camera to switch"
@@ -1028,18 +1014,72 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.statusBar().showMessage(f"{camera.name} {mode} queued on Companion ({location}).")
 
     def _open_preview_log(self) -> None:
-        if self.preview_diagnostics is None:
-            self.statusBar().showMessage("Preview diagnostics could not open a log file.")
+        path = self.profile_path.parent / "preview_diagnostics.log"
+        if not path.is_file():
+            self.statusBar().showMessage("No preview log yet. Turn on LOG to start recording.")
             return
-        path = self.preview_diagnostics.path
         if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
             QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path.parent)))
         self.statusBar().showMessage(f"Preview log: {path}")
 
+    def _update_log_button(self) -> None:
+        enabled = self.preview_diagnostics is not None
+        with QtCore.QSignalBlocker(self.log_button):
+            self.log_button.setChecked(enabled)
+        self.log_button.setText("LOG ON" if enabled else "LOG OFF")
+        color = "#187E58" if enabled else "#343942"
+        self.log_button.setStyleSheet(
+            f"background: {color}; color: white; font-weight: bold; "
+            "border: 1px solid #9FB0C0; border-radius: 4px; padding: 6px 12px;"
+        )
+        self.mark_preview_glitch_action.setEnabled(enabled)
+
+    def _set_preview_logging(self, enabled: bool, persist: bool = True) -> bool:
+        enabled = bool(enabled)
+        if enabled and self.preview_diagnostics is None:
+            try:
+                diagnostics = PreviewDiagnostics(self.profile_path)
+                diagnostics.record("logging_started", camera_count=len(self.profile.cameras))
+            except OSError as exc:
+                self.statusBar().showMessage(f"Could not start preview log: {exc}")
+                self._update_log_button()
+                return False
+            self.preview_diagnostics = diagnostics
+            now = time.monotonic()
+            for camera_id, token in self._preview_tokens_by_camera.items():
+                worker = self._preview_workers.get(token)
+                camera = next((item for item in self.profile.cameras if item.id == camera_id), None)
+                if worker is not None and camera is not None and hasattr(worker, "set_diagnostics"):
+                    worker.set_diagnostics(diagnostics, camera.id, camera.name)
+                self._preview_recent_frames[camera_id] = deque(maxlen=6)
+                self._preview_diag_last_at[camera_id] = now
+                self._preview_diag_last_counts[camera_id] = (
+                    self._preview_displayed_total.get(camera_id, 0),
+                    getattr(worker, "published_frames", 0),
+                )
+            self.statusBar().showMessage("Preview diagnostic logging enabled.")
+        elif not enabled and self.preview_diagnostics is not None:
+            diagnostics = self.preview_diagnostics
+            self.preview_diagnostics = None
+            for worker in self._preview_workers.values():
+                if hasattr(worker, "set_diagnostics"):
+                    worker.set_diagnostics(None, "", "")
+            diagnostics.record("logging_stopped")
+            diagnostics.close()
+            self._preview_recent_frames.clear()
+            self._preview_diag_last_at.clear()
+            self._preview_diag_last_counts.clear()
+            self.statusBar().showMessage("Preview diagnostic logging disabled.")
+        self.profile.preview_logging_enabled = self.preview_diagnostics is not None
+        self._update_log_button()
+        if persist:
+            self._save_profile()
+        return True
+
     def _mark_preview_glitch(self) -> None:
         diagnostics = self.preview_diagnostics
         if diagnostics is None:
-            self.statusBar().showMessage("Preview diagnostics could not open a log file.")
+            self.statusBar().showMessage("Turn on LOG before marking a preview glitch.")
             return
         mark = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
         now = time.monotonic()
@@ -1123,6 +1163,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         camera_id = self.router.selected_id
         if camera_id is None:
             return
+        if self.tracking.snapshot(camera_id)["cameras"].get(camera_id, {}).get("target_id") is not None:
+            self._release_target()
+            return
         try:
             target = self.tracking.confirm(camera_id)
             self._arm_takeover()
@@ -1172,20 +1215,15 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _view_changed(self, *_args) -> None:
         if self.profile.show_controls and not self.controls_action.isChecked():
             self._stop_now()
-        self.profile.show_sidebar = self.sidebar_action.isChecked()
         self.profile.show_controls = self.controls_action.isChecked()
         self.profile.show_empty_cameras = self.empty_cameras_action.isChecked()
         self._apply_view_preferences()
         self._save_profile()
 
     def _apply_view_preferences(self) -> None:
-        self.camera_group.setVisible(self.profile.show_sidebar)
         self.controls_scroll.setVisible(self.profile.show_controls)
-        self.sidebar_action.setToolTip(
-            "Hide camera sidebar" if self.profile.show_sidebar else "Show camera sidebar"
-        )
         self.controls_action.setToolTip(
-            "Hide buttons and controls" if self.profile.show_controls else "Show buttons and controls"
+            "Hide the right control palette" if self.profile.show_controls else "Show the right control palette"
         )
         self.empty_cameras_action.setToolTip(
             "Hide unconfigured camera slots" if self.profile.show_empty_cameras
@@ -1259,7 +1297,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         height = max(1, self.preview_group.height() - 80)
 
         def frame_area(tile_width: float, tile_height: float) -> float:
-            frame_height = max(1.0, tile_height - 58)  # Tile title and status.
+            frame_height = max(1.0, tile_height - 220)  # Title and status rows below video.
             frame_width = min(tile_width, frame_height * 16 / 9)
             return frame_width * min(frame_height, frame_width * 9 / 16)
 
@@ -1268,8 +1306,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             and frame_area(width, (height - 6) / 2)
             > frame_area((width - 6) / 2, height) * 1.05
         )
+        columns = 3 if len(visible_tiles) == 3 else (
+            1 if vertical_pair or len(visible_tiles) <= 1 else 2
+        )
         signature = (
-            tuple(tile.slot for tile in visible_tiles), self.profile.show_empty_cameras, vertical_pair
+            tuple(tile.slot for tile in visible_tiles), self.profile.show_empty_cameras, columns
         )
         if signature == self._preview_layout_signature:
             return
@@ -1278,37 +1319,41 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.preview_grid.removeWidget(tile)
             tile.hide()
         for position, tile in enumerate(visible_tiles):
-            row, column = (position, 0) if vertical_pair else divmod(position, 2)
-            span = 2 if vertical_pair or (position == len(visible_tiles) - 1 and len(visible_tiles) % 2) else 1
-            self.preview_grid.addWidget(tile, row, column, 1, span)
+            row, column = divmod(position, columns)
+            self.preview_grid.addWidget(tile, row, column)
             tile.show()
-        self.preview_grid.setColumnStretch(0, 1)
-        self.preview_grid.setColumnStretch(1, 1)
-        self.preview_grid.setRowStretch(0, 1 if visible_tiles else 0)
-        self.preview_grid.setRowStretch(1, 1 if len(visible_tiles) > 2 or vertical_pair else 0)
+        rows = (len(visible_tiles) + columns - 1) // columns
+        for column in range(3):
+            self.preview_grid.setColumnStretch(column, 1 if column < columns else 0)
+        for row in range(4):
+            self.preview_grid.setRowStretch(row, 1 if row < rows else 0)
         self.empty_preview_label.setVisible(not visible_tiles)
         self.preview_layout.setStretch(1, 0 if visible_tiles else 1)
         self.preview_layout.setStretch(2, 1 if visible_tiles else 0)
 
-    def _open_mapping_dialog(self) -> None:
+    def _open_mapping_dialog(self, page: str | None = None) -> None:
         if self._mapping_dialog is not None:
+            if page:
+                self._mapping_dialog.page_list.setCurrentRow(self._mapping_dialog._page_index(page))
             self._mapping_dialog.raise_()
             self._mapping_dialog.activateWindow()
             return
         self._release_keyboard_holds()
+        self._cancel_preset_operation()
         self._stop_now()
         dialog = ControlSettingsDialog(
             self.profile.mapping, self.profile.tracking,
             {
-                "show_sidebar": self.profile.show_sidebar,
                 "show_controls": self.profile.show_controls,
                 "show_empty_cameras": self.profile.show_empty_cameras,
-            }, self,
+                "preview_logging_enabled": self.profile.preview_logging_enabled,
+            }, self, profile=self.profile,
+            companion_status=self.companion_monitor.snapshot(),
         )
-        dialog.camera_requested.connect(self._edit_camera)
-        dialog.companion_requested.connect(self._configure_companion)
-        dialog.api_requested.connect(self._configure_api)
         dialog.reset_face_requested.connect(self._reset_selected_face)
+        dialog.test_camera_requested.connect(self._test_camera)
+        if page:
+            dialog.page_list.setCurrentRow(dialog._page_index(page))
         device = next((item for item in self._devices if item.index == self._device_index), None)
         dialog.set_device(device.name if device else None)
         reading = self.joystick.poll(self._device_index) if self._device_index is not None else None
@@ -1322,6 +1367,25 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if dialog is None:
             return
         if result == QtWidgets.QDialog.Accepted and dialog.mapping_result is not None:
+            if dialog.cameras_result is not None and dialog.cameras_result != self.profile.cameras:
+                previous = {camera.id: camera for camera in self.profile.cameras}
+                try:
+                    for camera in dialog.cameras_result:
+                        if camera.id in previous and camera != previous[camera.id]:
+                            self.tracking.reset_camera(camera.id)
+                    self.router.set_cameras(dialog.cameras_result)
+                except OSError as exc:
+                    self.statusBar().showMessage(f"Could not update cameras: {exc}")
+                    self._mapping_dialog = None
+                    dialog.deleteLater()
+                    return
+                selected = self.profile.selected_camera_id
+                self.profile.cameras = dialog.cameras_result
+                self._refresh_camera_list(selected)
+            if dialog.home_method_result is not None:
+                self.profile.home_method = dialog.home_method_result
+                self.profile.home_preset = dialog.home_preset_result
+                self.profile.preset_slots = dialog.preset_slots_result or {}
             self.profile.mapping = dialog.mapping_result
             device = next((item for item in self._devices if item.index == self._device_index), None)
             if device is not None and "simtask farmstick" in device.name.lower():
@@ -1345,18 +1409,47 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self.tracking.set_options(**asdict(self.profile.tracking))
             if dialog.view_result is not None:
                 for key, value in dialog.view_result.items():
-                    setattr(self.profile, key, value)
+                    if key != "preview_logging_enabled":
+                        setattr(self.profile, key, value)
                 for action, value in (
-                    (self.sidebar_action, self.profile.show_sidebar),
                     (self.controls_action, self.profile.show_controls),
                     (self.empty_cameras_action, self.profile.show_empty_cameras),
                 ):
                     with QtCore.QSignalBlocker(action):
                         action.setChecked(value)
                 self._apply_view_preferences()
+                logging_ok = self._set_preview_logging(
+                    dialog.view_result["preview_logging_enabled"], persist=False,
+                )
+            else:
+                logging_ok = True
+            restart_api = False
+            if dialog.api_result is not None:
+                api = dialog.api_result
+                old_api = (
+                    self.profile.api_enabled, self.profile.api_host,
+                    self.profile.api_port, self.profile.api_token,
+                )
+                new_api = (api["enabled"], api["host"], api["port"], api["token"])
+                if new_api != old_api:
+                    self.profile.api_enabled, self.profile.api_host, \
+                        self.profile.api_port, self.profile.api_token = new_api
+                    restart_api = True
+            if (dialog.companion_result is not None
+                    and dialog.companion_result != self.profile.companion):
+                self.companion_monitor.stop()
+                self.profile.companion = dialog.companion_result
+                self.companion_monitor = CompanionMonitor(self.profile.companion)
+                self.companion_monitor.start()
+                restart_api = True
+            if restart_api:
+                self._stop_api()
+                self._start_api()
             self._load_mapping()
             self._save_profile()
-            self.statusBar().showMessage("Settings saved. Move the joystick to take control.")
+            self._update_integrations()
+            if logging_ok:
+                self.statusBar().showMessage("Options saved. Move the joystick to take control.")
         self._mapping_dialog = None
         self._last_buttons = []
         self._arm_takeover()
@@ -1374,7 +1467,6 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 if camera.id == selected_id:
                     selected_row = row
             self.camera_list.setCurrentRow(selected_row if selected_row >= 0 else (0 if self.camera_list.count() else -1))
-        self.add_button.setEnabled(len(self.profile.cameras) < MAX_CAMERAS)
         self._pending_camera_id = None
         self._sync_preview_tiles()
         self._select_camera()
@@ -1388,6 +1480,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         camera = self._current_camera()
         camera_id = camera.id if camera else None
         previous_id = self.profile.selected_camera_id
+        if (self._preset_operation is not None
+                and camera_id != self._preset_armed_camera_id):
+            self._cancel_preset_operation("Camera changed; preset operation cancelled.")
         self.router.select(camera_id)
         self.tracking.set_selected(camera_id)
         self.profile.selected_camera_id = camera_id
@@ -1546,10 +1641,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._preview_fps_started[camera_id] = time.monotonic()
         self._preview_frames_drawn[camera_id] = 0
         self._preview_displayed_total[camera_id] = 0
-        self._preview_recent_frames[camera_id] = deque(maxlen=6)
+        if self.preview_diagnostics is not None:
+            self._preview_recent_frames[camera_id] = deque(maxlen=6)
+            self._preview_diag_last_at[camera_id] = time.monotonic()
+            self._preview_diag_last_counts[camera_id] = (0, 0)
         self._preview_last_ui_fps[camera_id] = 0.0
-        self._preview_diag_last_at[camera_id] = time.monotonic()
-        self._preview_diag_last_counts[camera_id] = (0, 0)
         if not camera.rtsp_url:
             message = "Edit this camera to add an RTSP URL."
             tile.preview_widget.set_message(message)
@@ -1659,6 +1755,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f"Could not refresh camera motion: {exc}")
         self._sync_dispatcher_state()
         self._update_motion_indicators()
+        self._update_preset_prompt()
         self._update_integrations()
 
     def _update_integrations(self) -> None:
@@ -1670,6 +1767,20 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.ai_status_label.setText(
             "AI error" if status == "error" else f"AI {status}"
         )
+        ai_text = {
+            "ready": "AI ON", "loading": "AI LOADING", "error": "AI ERROR",
+        }.get(status, "AI OFF")
+        if self.ai_action.text() != ai_text:
+            self.ai_action.setText(ai_text)
+        ai_color = {
+            "ready": "#187E58", "loading": "#8A5D16", "error": "#B52D33",
+        }.get(status, "#343942")
+        if self.ai_action.property("statusColor") != ai_color:
+            self.ai_action.setProperty("statusColor", ai_color)
+            self.ai_action.setStyleSheet(
+                f"background: {ai_color}; color: white; font-weight: bold; "
+                "border: 1px solid #9FB0C0; border-radius: 4px; padding: 6px 12px;"
+            )
         self.ai_status_label.setToolTip(tracking["error"])
         if status == "error" and self.ai_action.isChecked():
             with QtCore.QSignalBlocker(self.ai_action):
@@ -1677,6 +1788,15 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             for worker in self._preview_workers.values():
                 worker.set_analysis_enabled(False)
             self.statusBar().showMessage(f"AI tracking failed: {tracking['error']}")
+        selected_state = tracking["cameras"].get(self.router.selected_id, {})
+        tracking_selected = selected_state.get("target_id") is not None
+        target_text = "STOP TRACKING" if tracking_selected else "Track selected"
+        if self.confirm_target_button.text() != target_text:
+            self.confirm_target_button.setText(target_text)
+            self.confirm_target_button.setStyleSheet(
+                "background: #187E58; color: white; font-weight: bold;"
+                if tracking_selected else ""
+            )
         if production["enabled"]:
             self.companion_status_label.setText(
                 "Companion connected" if production["connected"] else "Companion offline"
@@ -1703,7 +1823,19 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             else:
                 tile.tracking_label.setText(f"AI {status}")
                 tile.tracking_label.setToolTip("")
-            tile.preview_widget.set_tally([
+            tracking_status = state.get("status") if status == "ready" else status
+            tracking_color = {
+                "tracking": "#187E58", "manual control": "#8A5D16",
+                "target lost": "#A43A38", "waiting for target": "#8A5D16",
+                "loading": "#8A5D16", "error": "#A43A38",
+            }.get(tracking_status, "#3B4653")
+            if tile.tracking_label.property("statusColor") != tracking_color:
+                tile.tracking_label.setProperty("statusColor", tracking_color)
+                tile.tracking_label.setStyleSheet(
+                    f"background: {tracking_color}; color: white; border-radius: 3px; "
+                    "padding: 4px 8px; font-weight: bold; font-size: 11pt;"
+                )
+            tile.set_tally([
                 label for group, label in (("program", "PGM"), ("preview", "PVW"), ("monitor", "MON"))
                 if camera_id in production["matched"][group]
             ])
@@ -1740,7 +1872,14 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self._arm_takeover()
         with QtCore.QSignalBlocker(self.authority_action):
             self.authority_action.setChecked(self.router.authority == "external")
-        self.authority_action.setText("Reclaim" if self.router.authority == "external" else "Keypad")
+        authority_text = "KEYPAD ACTIVE" if self.router.authority == "external" else "KEYPAD OFF"
+        if self.authority_action.text() != authority_text:
+            self.authority_action.setText(authority_text)
+            self.authority_action.setStyleSheet(
+                "background: #8A5D16; color: white; font-weight: bold;"
+                if self.router.authority == "external" else
+                "background: #343942; color: white; font-weight: bold;"
+            )
         self.authority_action.setToolTip(
             "Reclaim software control from the external PTZ keypad"
             if self.router.authority == "external" else
@@ -1764,7 +1903,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
 
     def _update_motion_indicators(self) -> None:
         for camera_id, tile in self._preview_tiles_by_camera.items():
-            tile.preview_widget.set_moving(self.router.is_moving(camera_id))
+            tile.set_moving(self.router.is_moving(camera_id))
 
     def _on_preview_status(self, token: int, message: str) -> None:
         camera_id = self._preview_camera_by_token.get(token)
@@ -1793,71 +1932,25 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if row < self.camera_list.count():
             self.camera_list.setCurrentRow(row)
 
-    def _add_camera(self) -> None:
-        if len(self.profile.cameras) >= MAX_CAMERAS:
-            QtWidgets.QMessageBox.information(
-                self, "Four-camera limit", "This controller supports up to four cameras."
+    def _test_camera(self, camera: Camera | None = None) -> None:
+        camera = camera or self._current_camera()
+        if camera is None:
+            return
+        try:
+            client = (
+                self._status_client_factory(camera) if self._status_client_factory is not None
+                else ViscaOverIpClient(camera.host, camera.port)
             )
-            return
-        dialog = CameraDialog(self)
-        if dialog.exec_() != QtWidgets.QDialog.Accepted or dialog.camera is None:
-            return
-        self.profile.cameras.append(dialog.camera)
-        self.router.set_cameras(self.profile.cameras)
-        self._refresh_camera_list(dialog.camera.id)
-
-    def _edit_camera(self) -> None:
-        old = self._current_camera()
-        if old is None:
-            return
-        dialog = CameraDialog(self, old)
-        if dialog.exec_() != QtWidgets.QDialog.Accepted or dialog.camera is None:
-            return
-        try:
-            self.tracking.reset_camera(old.id)
-        except OSError as exc:
-            self.statusBar().showMessage(f"Could not stop tracking before camera edit: {exc}")
-            return
-        try:
-            self.router.set_cameras([
-                dialog.camera if camera.id == old.id else camera for camera in self.profile.cameras
-            ])
-        except OSError as exc:
-            self.statusBar().showMessage(f"Could not stop camera before editing: {exc}")
-            return
-        self.profile.cameras = [
-            dialog.camera if camera.id == old.id else camera for camera in self.profile.cameras
-        ]
-        self._refresh_camera_list(dialog.camera.id)
-
-    def _remove_camera(self) -> None:
-        camera = self._current_camera()
-        if camera is None:
-            return
-        remaining = [item for item in self.profile.cameras if item.id != camera.id]
-        try:
-            self.router.set_cameras(remaining)
-        except OSError as exc:
-            self.statusBar().showMessage(f"Could not stop camera before removing: {exc}")
-            return
-        self.profile.cameras = remaining
-        self._refresh_camera_list(remaining[0].id if remaining else None)
-
-    def _test_camera(self) -> None:
-        camera = self._current_camera()
-        if camera is None:
-            return
-        try:
-            client = self.router.client()
-            if client is None:
-                return
             power = client.inquiry_power()
             if power is None:
-                self.statusBar().showMessage(f"{camera.name}: camera replied, power state unknown.")
+                message = f"{camera.name}: camera replied, power state unknown."
             else:
-                self.statusBar().showMessage(f"{camera.name}: reachable, power {'on' if power else 'off'}.")
+                message = f"{camera.name}: reachable, power {'on' if power else 'off'}."
         except (OSError, TimeoutError, ValueError) as exc:
-            self.statusBar().showMessage(f"{camera.name}: no VISCA reply ({exc}).")
+            message = f"{camera.name}: no VISCA reply ({exc})."
+        self.statusBar().showMessage(message)
+        if self._mapping_dialog is not None:
+            self._mapping_dialog.learn_status.setText(message)
 
     def _refresh_devices(self) -> None:
         previous_index = self._device_index
@@ -1932,6 +2025,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._sync_dispatcher_state()
         reading = self.joystick.poll(self._device_index) if self._device_index is not None else None
         if reading is None:
+            if self._preset_hold_button is not None:
+                self._cancel_preset_operation("Controller disconnected; preset operation cancelled.")
             if self._mapping_dialog is not None:
                 self._mapping_dialog.receive_input(None)
             if self._connected:
@@ -1989,6 +2084,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self._last_axes = axes
                 self._last_buttons = buttons
                 return
+
+        self._poll_preset_buttons(buttons, self._last_buttons, mapping)
 
         selected_before = self.router.selected_id
         previous_edge = pressed_action("previous_camera")
@@ -2200,7 +2297,167 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         except (OSError, PermissionError) as exc:
             self.statusBar().showMessage(f"Could not resume AI tracking: {exc}")
 
+    def _set_preset_operation(self, operation: str) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            self.statusBar().showMessage("Select a camera before using presets.")
+            return
+        if self._preset_operation == operation and self._preset_armed_camera_id == camera.id:
+            self._cancel_preset_operation("Preset operation cancelled.")
+            return
+        self._preset_operation = operation
+        self._preset_armed_camera_id = camera.id
+        self._preset_hold_button = None
+        self._preset_hold_slot = None
+        self._preset_hold_started = 0.0
+        self._preset_notice = ""
+        self._update_preset_prompt()
+
+    def _cancel_preset_operation(self, message: str = "") -> None:
+        self._preset_operation = None
+        self._preset_armed_camera_id = None
+        self._preset_hold_button = None
+        self._preset_hold_slot = None
+        self._preset_hold_started = 0.0
+        self._preset_notice = message
+        self._preset_notice_until = time.monotonic() + 4 if message else 0.0
+        if hasattr(self, "preset_prompt"):
+            self._update_preset_prompt()
+
+    def _update_preset_prompt(self) -> None:
+        operation = self._preset_operation
+        if operation is not None:
+            camera = self._current_camera()
+            if self._preset_hold_button is not None:
+                remaining = max(0.0, 3.0 - (time.monotonic() - self._preset_hold_started))
+                text = (
+                    f"{operation.upper()} {self._preset_hold_slot}: "
+                    f"{remaining:.1f}s — hold, then release to confirm."
+                    if remaining > 0 else
+                    f"{operation.upper()} {self._preset_hold_slot}: ready — release to confirm."
+                )
+            else:
+                text = (
+                    f"{operation.upper()} ARMED for {camera.name if camera else 'camera'}: "
+                    "hold preset A–D for 3 seconds on the controller, then release. "
+                    "Click A–D on screen to apply immediately. Press the same mode again to cancel."
+                )
+            color = "#8A5D16" if operation == "save" else "#A43A38"
+        elif self._preset_notice and time.monotonic() < self._preset_notice_until:
+            text = self._preset_notice
+            color = "#187E58" if "saved" in text.lower() or "recalled" in text.lower() else "#52606D"
+        else:
+            text = "Press A–D to recall. Press SAVE or CLEAR to arm the next preset."
+            color = "#343942"
+        if self.preset_prompt.text() != text:
+            self.preset_prompt.setText(text)
+        if operation is not None:
+            if self._preset_hold_button is not None:
+                remaining = max(0.0, 3.0 - (time.monotonic() - self._preset_hold_started))
+                banner_text = (
+                    f"{operation.upper()} {self._preset_hold_slot}: {remaining:.1f}s · HOLD"
+                    if remaining > 0 else
+                    f"{operation.upper()} {self._preset_hold_slot}: RELEASE NOW"
+                )
+            else:
+                banner_text = f"{operation.upper()} ARMED · hold A–D for 3s"
+            if self.preset_banner.text() != banner_text:
+                self.preset_banner.setText(banner_text)
+            if self.preset_banner.property("bannerColor") != color:
+                self.preset_banner.setProperty("bannerColor", color)
+                self.preset_banner.setStyleSheet(
+                    f"background: {color}; color: white; font-weight: bold; "
+                    "border-radius: 4px; padding: 6px 10px;"
+                )
+            if self.preset_banner.isHidden():
+                self.preset_banner.show()
+        elif not self.preset_banner.isHidden():
+            self.preset_banner.hide()
+        if self.preset_prompt.property("promptColor") != color:
+            self.preset_prompt.setProperty("promptColor", color)
+            self.preset_prompt.setStyleSheet(
+                f"background: {color}; color: white; font-weight: bold; "
+                "border-radius: 4px; padding: 7px;"
+            )
+        if getattr(self, "_preset_button_mode", None) != operation:
+            self._preset_button_mode = operation
+            self.preset_save_button.setStyleSheet(
+                "background: #8A5D16; color: white; font-weight: bold;"
+                if operation == "save" else ""
+            )
+            self.preset_clear_button.setStyleSheet(
+                "background: #A43A38; color: white; font-weight: bold;"
+                if operation == "clear" else ""
+            )
+
+    def _activate_preset(self, slot: str) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        operation = self._preset_operation or "recall"
+        if self._preset_operation and camera.id != self._preset_armed_camera_id:
+            self._cancel_preset_operation("Camera changed; preset operation cancelled.")
+            return
+        number = self.profile.preset_number(camera.id, slot)
+        if operation in ("recall", "save") and not self._stop_now():
+            return
+        try:
+            client = self.router.client()
+            if client is None:
+                return
+            getattr(client, f"preset_{operation}")(number)
+        except (OSError, ValueError, AttributeError) as exc:
+            self._cancel_preset_operation(f"Preset {operation} failed: {exc}")
+            self.statusBar().showMessage(f"Preset {operation} failed: {exc}")
+            return
+        past = {"recall": "recalled", "save": "saved", "clear": "cleared"}[operation]
+        message = f"{camera.name}: preset {slot} (VISCA {number}) {past}."
+        self._cancel_preset_operation(message)
+        self.statusBar().showMessage(message)
+
+    def _poll_preset_buttons(
+        self, buttons: list[bool], previous: list[bool], mapping: JoystickMapping,
+    ) -> None:
+        def edge(action: str) -> bool:
+            return any(
+                button_down(buttons, index) and not button_down(previous, index)
+                for index in mapping.buttons_for(action)
+            )
+
+        if edge("preset_save"):
+            self._set_preset_operation("save")
+        if edge("preset_clear"):
+            self._set_preset_operation("clear")
+        if self._preset_hold_button is not None:
+            if button_down(buttons, self._preset_hold_button):
+                self._update_preset_prompt()
+                return
+            slot = self._preset_hold_slot
+            elapsed = time.monotonic() - self._preset_hold_started
+            self._preset_hold_button = None
+            self._preset_hold_slot = None
+            self._preset_hold_started = 0.0
+            if elapsed >= 3.0 and slot is not None:
+                self._activate_preset(slot)
+            else:
+                self._update_preset_prompt()
+            return
+        for slot in PRESET_SLOTS:
+            action = f"preset_{slot.lower()}"
+            for index in mapping.buttons_for(action):
+                if not button_down(buttons, index) or button_down(previous, index):
+                    continue
+                if self._preset_operation is None:
+                    self._activate_preset(slot)
+                else:
+                    self._preset_hold_button = index
+                    self._preset_hold_slot = slot
+                    self._preset_hold_started = time.monotonic()
+                    self._update_preset_prompt()
+                return
+
     def _stop_now(self) -> bool:
+        self._cancel_preset_operation()
         self._manual.clear()
         self._manual_focus = None
         self._manual_focus_source = None
@@ -2223,6 +2480,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if camera is None:
             return False
         if camera_id == self.router.selected_id:
+            self._cancel_preset_operation()
             self._manual.clear()
             self._manual_focus = None
             self._manual_focus_source = None
@@ -2240,6 +2498,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             return False
 
     def _stop_all_now(self) -> bool:
+        self._cancel_preset_operation()
         self._manual.clear()
         self._manual_focus = None
         self._manual_focus_source = None
@@ -2264,9 +2523,15 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         try:
             client = self.router.client()
             if client is not None:
-                getattr(client, method)()
-                self.statusBar().showMessage("Command sent.")
-        except OSError as exc:
+                if method == "home" and self.profile.home_method == "preset":
+                    client.preset_recall(self.profile.home_preset)
+                    self.statusBar().showMessage(
+                        f"Home recalled VISCA preset {self.profile.home_preset}."
+                    )
+                else:
+                    getattr(client, method)()
+                    self.statusBar().showMessage("Command sent.")
+        except (OSError, ValueError, AttributeError) as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
 
     def _send_lens_action(self, method: str) -> None:

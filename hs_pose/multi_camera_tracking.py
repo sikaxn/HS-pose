@@ -701,6 +701,7 @@ class TrackingCoordinator:
         finally:
             state.ai_token = None
             state.target_id = None
+            state.selected_candidate_id = None
             state.anchor = None
             state.manual_paused = False
             state.resume_requested = False

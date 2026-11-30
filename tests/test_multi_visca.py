@@ -24,7 +24,7 @@ from hs_pose.multi_visca import (
 from hs_pose.preview_worker import PreviewWorker
 from hs_pose.ui.controller_map_dialog import ControllerMapDialog, InputLearner
 from hs_pose.ui.control_settings_dialog import ControlSettingsDialog
-from hs_pose.ui.visca_control_window import CameraDialog, ViscaControlWindow
+from hs_pose.ui.visca_control_window import ViscaControlWindow
 from hs_pose.visca_over_ip import ViscaOverIpClient
 
 
@@ -446,6 +446,21 @@ class TestTransport(unittest.TestCase):
             )
         ])
 
+    def test_preset_save_clear_and_recall_packets_use_displayed_number(self):
+        FakeSocket.packets = []
+        with patch("hs_pose.visca_over_ip.socket.socket", return_value=FakeSocket()):
+            client = ViscaOverIpClient("127.0.0.1")
+            client.preset_save(4)
+            client.preset_clear(4)
+            client.preset_recall(4)
+        self.assertEqual([packet[8:] for packet, _ in FakeSocket.packets], [
+            bytes.fromhex("81 01 04 3F 01 03 FF"),
+            bytes.fromhex("81 01 04 3F 00 03 FF"),
+            bytes.fromhex("81 01 04 3F 02 03 FF"),
+        ])
+        with self.assertRaises(ValueError):
+            client.preset_recall(0)
+
     def test_exposure_mode_inquiry_decodes_iris_control_modes(self):
         client = ViscaOverIpClient("127.0.0.1")
         for code, expected in (
@@ -689,6 +704,7 @@ class TestProfileAndUi(unittest.TestCase):
             )
             try:
                 window.show()
+                window.log_button.setChecked(True)
                 deadline = time.monotonic() + 1.5
                 while time.monotonic() < deadline:
                     self.app.processEvents()
@@ -703,6 +719,43 @@ class TestProfileAndUi(unittest.TestCase):
                 self.assertIn("glitch_mark", [event["event"] for event in events])
                 self.assertTrue(any(event["event"] == "glitch_camera" and event["images"] for event in events))
                 self.assertTrue(list(window.preview_diagnostics.image_dir.glob("*.jpg")))
+            finally:
+                window.close()
+
+    def test_preview_logging_defaults_off_and_toggles_without_reconnecting(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:1]
+        states = {profile.cameras[0].host: DemoCameraState(1)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            try:
+                camera_id = profile.cameras[0].id
+                token = window._preview_tokens_by_camera[camera_id]
+                log_path = path.parent / "preview_diagnostics.log"
+                self.assertFalse(window.log_button.isChecked())
+                self.assertIsNone(window.preview_diagnostics)
+                self.assertFalse(log_path.exists())
+                self.assertFalse(window.mark_preview_glitch_action.isEnabled())
+                window.log_button.setChecked(True)
+                self.assertTrue(window.log_button.isChecked())
+                self.assertTrue(log_path.is_file())
+                self.assertEqual(window._preview_tokens_by_camera[camera_id], token)
+                self.assertTrue(load_profile(path).preview_logging_enabled)
+                window.log_button.setChecked(False)
+                self.assertIsNone(window.preview_diagnostics)
+                self.assertFalse(window.mark_preview_glitch_action.isEnabled())
+                self.assertEqual(window._preview_tokens_by_camera[camera_id], token)
+                self.assertFalse(load_profile(path).preview_logging_enabled, (
+                    window.profile.preview_logging_enabled,
+                    json.loads(path.read_text())["preview_logging_enabled"],
+                ))
             finally:
                 window.close()
 
@@ -745,13 +798,24 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(mapping.iris_open_drive_button, -1)
 
     def test_new_camera_suggests_rtsp_url_but_preserves_custom_path(self):
-        dialog = CameraDialog(None)
-        dialog.host_input.setText("192.168.1.100")
-        self.assertEqual(dialog.rtsp_input.text(), "rtsp://192.168.1.100:554/live/av0")
-        dialog.rtsp_input.setText("rtsp://192.168.1.100:8554/stream1")
-        dialog.host_input.setText("192.168.1.101")
-        self.assertEqual(dialog.rtsp_input.text(), "rtsp://192.168.1.100:8554/stream1")
-        dialog.close()
+        profile = ControllerProfile()
+        dialog = ControlSettingsDialog(
+            profile.mapping, profile.tracking,
+            {"show_controls": True, "show_empty_cameras": False}, profile=profile,
+        )
+        try:
+            dialog._add_camera_row()
+            host = dialog.camera_table.cellWidget(0, 1)
+            rtsp = dialog.camera_table.cellWidget(0, 3)
+            host.setText("192.168.1.100")
+            self.assertEqual(rtsp.text(), "rtsp://192.168.1.100:554/live/av0")
+            host.setText("192.168.1.101")
+            self.assertEqual(rtsp.text(), "rtsp://192.168.1.101:554/live/av0")
+            rtsp.setText("rtsp://192.168.1.101:8554/stream1")
+            host.setText("192.168.1.102")
+            self.assertEqual(rtsp.text(), "rtsp://192.168.1.101:8554/stream1")
+        finally:
+            dialog.close()
 
     def test_farmstick_device_gets_ministick_and_z_axis_defaults(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -790,7 +854,8 @@ class TestProfileAndUi(unittest.TestCase):
                 path, FakeJoystick(), ViscaRouter(client_factory=FakeClient)
             )
             self.assertEqual([tile.camera_id for tile in window.preview_tiles], ["1", "2", "3", "4"])
-            self.assertFalse(window.add_button.isEnabled())
+            self.assertFalse(hasattr(window, "camera_group"))
+            self.assertTrue(window.camera_list.isHidden())
             token = window._focus_tokens["3"]
             window._on_focus_status("3", token, "Manual")
             self.assertEqual(window._preview_tiles_by_camera["3"].af_label.text(), "AF OFF")
@@ -806,7 +871,7 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(window._preview_tiles_by_camera["2"].iris_label.text(), "IRIS ?")
             window._select_row(3)
             self.assertEqual(window.router.selected_id, "4")
-            self.assertIn("ACTIVE", window._preview_tiles_by_camera["4"].title_button.text())
+            self.assertIn("ACTIVE", window._preview_tiles_by_camera["4"].selection_label.text())
             window.close()
 
     def test_view_toggles_hide_panels_and_empty_tiles_and_persist(self):
@@ -823,16 +888,13 @@ class TestProfileAndUi(unittest.TestCase):
             self.app.processEvents()
             self.assertTrue(window.preview_tiles[2].isHidden())
             self.assertTrue(window.preview_tiles[3].isHidden())
-            preview_height = window.preview_group.height()
+            preview_width = window.preview_group.width()
             window.controls_action.setChecked(False)
             self.app.processEvents()
             self.assertTrue(window.controls_scroll.isHidden())
-            self.assertGreater(window.preview_group.height(), preview_height)
-            preview_width = window.preview_group.width()
-            window.sidebar_action.setChecked(False)
-            self.app.processEvents()
-            self.assertTrue(window.camera_group.isHidden())
             self.assertGreater(window.preview_group.width(), preview_width)
+            self.assertFalse(hasattr(window, "sidebar_action"))
+            self.assertTrue(window.camera_list.isHidden())
             self.assertIn("Active: A", window.active_camera_label.text())
             window.preview_tiles[1]._emit_selected()
             self.assertEqual(window.router.selected_id, "b")
@@ -845,8 +907,35 @@ class TestProfileAndUi(unittest.TestCase):
             window.close()
             saved = load_profile(path)
             self.assertFalse(saved.show_controls)
-            self.assertFalse(saved.show_sidebar)
             self.assertTrue(saved.show_empty_cameras)
+
+    def test_three_cameras_share_one_row_with_right_control_palette(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:3]
+        states = {camera.host: DemoCameraState(index + 1)
+                  for index, camera in enumerate(profile.cameras)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            try:
+                window.show()
+                self.app.processEvents()
+                for column in range(3):
+                    self.assertIs(
+                        window.preview_grid.itemAtPosition(0, column).widget(),
+                        window.preview_tiles[column],
+                    )
+                self.assertIsNone(window.preview_grid.itemAtPosition(1, 0))
+                self.assertGreater(window.controls_scroll.x(), window.preview_group.x())
+                self.assertEqual(self.app.palette().color(QtGui.QPalette.Window).name(), "#24272d")
+            finally:
+                window.close()
 
     def test_mapping_dialog_learns_axes_and_buttons_and_keeps_invert(self):
         dialog = ControllerMapDialog(JoystickMapping())
@@ -873,7 +962,7 @@ class TestProfileAndUi(unittest.TestCase):
              "show_empty_cameras": False},
         )
         try:
-            self.assertEqual(dialog.page_list.count(), 10)
+            self.assertEqual(dialog.page_list.count(), 14)
             self.assertEqual(dialog._button_slots["wheel_previous"][0].value(), 32)
             self.assertEqual(dialog._button_slots["wheel_previous"][1].value(), 38)
             for slot, number in enumerate((3, 5, 7, 9, 11)):
@@ -889,7 +978,7 @@ class TestProfileAndUi(unittest.TestCase):
             dialog.anchor_mode.setCurrentIndex(dialog.anchor_mode.findData("head"))
             dialog.sensitivity.setValue(74)
             dialog.show_skeleton.setChecked(True)
-            dialog.show_sidebar.setChecked(False)
+            dialog.show_controls.setChecked(False)
             dialog._save()
             self.assertEqual(dialog.mapping_result.buttons_for("pan_right"), (2, 4, 6, 8, 10))
             self.assertEqual(dialog.mapping_result.buttons_for("wheel_previous"), (31, 37))
@@ -899,9 +988,188 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(dialog.tracking_result.anchor_mode, "head")
             self.assertEqual(dialog.tracking_result.sensitivity, 74)
             self.assertTrue(dialog.tracking_result.show_skeleton)
-            self.assertFalse(dialog.view_result["show_sidebar"])
+            self.assertFalse(dialog.view_result["show_controls"])
         finally:
             dialog.close()
+
+    def test_options_include_cameras_api_companion_and_preset_numbers(self):
+        camera = Camera("a", "Stage", "127.0.0.1")
+        profile = ControllerProfile(
+            cameras=[camera], selected_camera_id="a",
+            home_method="preset", home_preset=6,
+            preset_slots={"a": {"A": 9}},
+        )
+        dialog = ControlSettingsDialog(
+            profile.mapping, profile.tracking,
+            {"show_sidebar": True, "show_controls": True, "show_empty_cameras": False},
+            profile=profile,
+        )
+        try:
+            pages = [dialog.page_list.item(i).text() for i in range(dialog.page_list.count())]
+            for page in ("Cameras", "Preset numbers", "HTTP API", "Companion"):
+                self.assertIn(page, pages)
+            self.assertEqual(dialog.preset_camera.currentData(), "a")
+            self.assertEqual(dialog.preset_spins["A"].value(), 9)
+            dialog.preset_spins["B"].setValue(12)
+            dialog.home_preset.setValue(15)
+            dialog.api_page.port.setValue(9988)
+            dialog._button_slots["preset_a"][0].setValue(21)
+            dialog._save()
+            self.assertEqual(dialog.cameras_result, [camera])
+            self.assertEqual(dialog.home_method_result, "preset")
+            self.assertEqual(dialog.home_preset_result, 15)
+            self.assertEqual(dialog.preset_slots_result["a"]["B"], 12)
+            self.assertEqual(dialog.api_result["port"], 9988)
+            self.assertIsNotNone(dialog.companion_result)
+            self.assertEqual(dialog.mapping_result.buttons_for("preset_a"), (20,))
+        finally:
+            dialog.close()
+
+    def test_new_camera_can_be_mapped_in_companion_before_saving_options(self):
+        camera = Camera("a", "Stage", "127.0.0.1")
+        profile = ControllerProfile(cameras=[camera])
+        dialog = ControlSettingsDialog(
+            profile.mapping, profile.tracking,
+            {"show_controls": True, "show_empty_cameras": False}, profile=profile,
+        )
+        try:
+            dialog.companion_page._command_rows["a"]["preview_action"].setText("17/1/1")
+            dialog._add_camera_row()
+            row = dialog.camera_table.rowCount() - 1
+            dialog.camera_table.cellWidget(row, 0).setText("Side")
+            dialog.camera_table.cellWidget(row, 1).setText("127.0.0.2")
+            added_id = dialog._camera_ids[row]
+            dialog.page_list.setCurrentRow(dialog._page_index("Companion"))
+            self.assertIn(added_id, dialog.companion_page._command_rows)
+            self.assertEqual(
+                dialog.companion_page._command_rows["a"]["preview_action"].text(), "17/1/1"
+            )
+            dialog.companion_page._command_rows[added_id]["preview_action"].setText("17/1/2")
+            dialog.page_list.setCurrentRow(dialog._page_index("Cameras"))
+            dialog.page_list.setCurrentRow(dialog._page_index("Companion"))
+            self.assertEqual(
+                dialog.companion_page._command_rows[added_id]["preview_action"].text(),
+                "17/1/2",
+            )
+            checked = []
+            dialog.test_camera_requested.connect(checked.append)
+            dialog.camera_table.selectRow(row)
+            dialog._request_camera_test()
+            self.assertEqual(checked[0].host, "127.0.0.2")
+            dialog._save()
+            self.assertEqual(len(dialog.cameras_result), 2)
+            self.assertEqual(dialog.companion_result.preview_actions[added_id], "17/1/2")
+            self.assertEqual(dialog.companion_result.preview_actions["a"], "17/1/1")
+        finally:
+            dialog.close()
+
+    def test_home_method_and_per_camera_presets_round_trip(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            profile = ControllerProfile(
+                cameras=[Camera("a", "A", "127.0.0.1"),
+                         Camera("b", "B", "127.0.0.2")],
+                home_method="preset", home_preset=22,
+                preset_slots={"a": {"A": 7, "B": 11}, "b": {"A": 33}},
+            )
+            save_profile(profile, path)
+            loaded = load_profile(path)
+            self.assertEqual((loaded.home_method, loaded.home_preset), ("preset", 22))
+            self.assertEqual(loaded.preset_number("a", "B"), 11)
+            self.assertEqual(loaded.preset_number("b", "A"), 33)
+            self.assertEqual(loaded.preset_number("b", "C"), 3)
+
+    def test_options_apply_camera_preset_and_companion_changes_to_desk(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:1]
+        states = {profile.cameras[0].host: DemoCameraState(1)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            try:
+                window._open_mapping_dialog("Cameras")
+                dialog = window._mapping_dialog
+                dialog.camera_table.cellWidget(0, 0).setText("Stage left")
+                dialog.home_method.setCurrentIndex(dialog.home_method.findData("preset"))
+                dialog.home_preset.setValue(12)
+                dialog.preset_spins["A"].setValue(15)
+                dialog.preview_logging.setChecked(True)
+                dialog.companion_page._command_rows[profile.cameras[0].id][
+                    "preview_action"
+                ].setText("17/1/1")
+                dialog._save()
+                self.assertEqual(window.profile.cameras[0].name, "Stage left")
+                self.assertEqual(window.profile.home_method, "preset")
+                self.assertEqual(window.profile.home_preset, 12)
+                self.assertTrue(window.log_button.isChecked())
+                self.assertTrue(window.profile.preview_logging_enabled)
+                self.assertEqual(window.profile.preset_number(profile.cameras[0].id, "A"), 15)
+                self.assertEqual(
+                    window.profile.companion.preview_actions[profile.cameras[0].id],
+                    "17/1/1",
+                )
+                self.assertEqual(load_profile(path).cameras[0].name, "Stage left")
+            finally:
+                window.close()
+
+    def test_preset_controller_hold_countdown_and_release(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:1]
+        camera = profile.cameras[0]
+        profile.preset_slots = {camera.id: {"A": 7}}
+        profile.mapping = JoystickMapping(button_bindings={
+            "preset_a": (0,), "preset_save": (1,), "preset_clear": (2,),
+        })
+        state = DemoCameraState(1)
+        states = {camera.host: state}
+        clients = lambda item: DemoViscaClient(item, states[item.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            try:
+                window._set_preset_operation("save")
+                self.assertEqual(window._preset_operation, "save")
+                window._poll_preset_buttons([True], [False], profile.mapping)
+                self.assertIn("3.0s", window.preset_prompt.text())
+                self.assertIn("3.0s", window.preset_banner.text())
+                window._poll_preset_buttons([False], [True], profile.mapping)
+                self.assertNotIn(7, state.presets)
+                self.assertEqual(window._preset_operation, "save")
+                window._poll_preset_buttons([True], [False], profile.mapping)
+                window._preset_hold_started -= 3.1
+                window._update_preset_prompt()
+                self.assertIn("release to confirm", window.preset_prompt.text())
+                self.assertIn("RELEASE NOW", window.preset_banner.text())
+                window._poll_preset_buttons([False], [True], profile.mapping)
+                self.assertIn(7, state.presets, window.statusBar().currentMessage())
+                self.assertIsNone(window._preset_operation)
+                window.profile.home_method = "preset"
+                window.profile.home_preset = 7
+                state.presets[7] = (0.3, 0.2, 0.4)
+                window._send_action("home")
+                pan, tilt, zoom, _focus, _exposure = state.snapshot()
+                self.assertEqual((pan, tilt, zoom), (0.3, 0.2, 0.4))
+                window._set_preset_operation("clear")
+                window._poll_preset_buttons([True], [False], profile.mapping)
+                window._preset_hold_started -= 3.1
+                window._poll_preset_buttons([False], [True], profile.mapping)
+                self.assertNotIn(7, state.presets)
+                window._set_preset_operation("save")
+                window._set_preset_operation("save")
+                self.assertIsNone(window._preset_operation)
+            finally:
+                window.close()
 
     def test_joystick_motion_pauses_and_neutral_resumes_selected_person(self):
         profile = demo_profile()
@@ -997,6 +1265,10 @@ class TestProfileAndUi(unittest.TestCase):
                     time.sleep(0.01)
                 self.assertEqual(state["status"], "tracking")
                 self.assertEqual(state["target_id"], 1)
+                window._confirm_target()
+                state = window.tracking.snapshot(camera_id)["cameras"][camera_id]
+                self.assertIsNone(state["target_id"])
+                self.assertIsNone(state["selected_candidate_id"])
             finally:
                 window.close()
 
@@ -1043,7 +1315,7 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertIn(("pan_tilt", 6, 1, 2, 3), clients["a"].commands[a_commands:])
             self.assertTrue(window.router.is_moving("b"))
             window._refresh_motion_state()
-            self.assertTrue(window._preview_tiles_by_camera["b"].preview_widget._moving)
+            self.assertEqual(window._preview_tiles_by_camera["b"].motion_label.text(), "MOVING")
             window.camera_list.setCurrentRow(1)
             joystick.reading = ([0.2, 0.0], [False] * 8)
             window._poll()  # This nudge takes over B and reduces its speed.
@@ -1167,7 +1439,7 @@ class TestProfileAndUi(unittest.TestCase):
             tap(32)  # Drive mode wheel down
             self.assertEqual(window.router.selected_id, "a")
             self.assertEqual(window._pending_camera_id, "b")
-            self.assertIn("NEXT", window._preview_tiles_by_camera["b"].title_button.text())
+            self.assertIn("NEXT", window._preview_tiles_by_camera["b"].selection_label.text())
             tap(24)  # Press wheel inward
             self.assertEqual(window.router.selected_id, "b")
             tap(37)  # Work mode wheel up
@@ -1321,7 +1593,7 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertTrue(window.authority_action.isChecked())
             self.assertFalse(window.router.is_moving("a"))
             self.assertFalse(window.router.is_moving("b"))
-            window.authority_action.trigger()
+            window.authority_action.click()
             self.assertEqual(window.router.authority, "software")
             window.close()
 
@@ -1379,10 +1651,10 @@ class TestProfileAndUi(unittest.TestCase):
             wait_for_color("a", QtGui.QColor(255, 0, 0))
             wait_for_color("b", QtGui.QColor(0, 255, 0))
             tokens_before = dict(window._preview_tokens_by_camera)
-            self.assertIn("ACTIVE", window._preview_tiles_by_camera["a"].title_button.text())
+            self.assertIn("ACTIVE", window._preview_tiles_by_camera["a"].selection_label.text())
             window.camera_list.setCurrentRow(1)
             self.assertEqual(tokens_before, window._preview_tokens_by_camera)
-            self.assertIn("ACTIVE", window._preview_tiles_by_camera["b"].title_button.text())
+            self.assertIn("ACTIVE", window._preview_tiles_by_camera["b"].selection_label.text())
             wait_for_color("a", QtGui.QColor(255, 0, 0))
             wait_for_color("b", QtGui.QColor(0, 255, 0))
             window.close()

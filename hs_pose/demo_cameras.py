@@ -26,6 +26,7 @@ class DemoCameraState:
         self.zoom_drive = 0.0
         self.focus_mode = "Auto"
         self.exposure_mode = "Full Auto"
+        self.presets: dict[int, tuple[float, float, float]] = {}
 
     def snapshot(self) -> tuple[float, float, float, str, str]:
         with self._lock:
@@ -76,6 +77,23 @@ class DemoViscaClient:
         with self.state._lock:
             self.state.pan = 0.0
             self.state.tilt = 0.0
+
+    def preset_save(self, number: int) -> None:
+        pan, tilt, zoom, _focus, _exposure = self.state.snapshot()
+        with self.state._lock:
+            self.state.presets[number] = (pan, tilt, zoom)
+
+    def preset_clear(self, number: int) -> None:
+        with self.state._lock:
+            self.state.presets.pop(number, None)
+
+    def preset_recall(self, number: int) -> None:
+        self.pan_tilt_stop()
+        self.zoom_stop()
+        with self.state._lock:
+            if number not in self.state.presets:
+                raise ValueError(f"Preset {number} is empty.")
+            self.state.pan, self.state.tilt, self.state.zoom = self.state.presets[number]
 
     def focus_near(self) -> None:
         self.state.focus_mode = "Manual"

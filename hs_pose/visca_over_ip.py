@@ -2,6 +2,8 @@ import socket
 
 
 class ViscaOverIpClient:
+    MAX_PRESET_NUMBER = 100
+
     def __init__(self, host: str, port: int = 52381, timeout: float = 0.5) -> None:
         self.host = host.strip()
         self.port = int(port)
@@ -83,6 +85,21 @@ class ViscaOverIpClient:
 
     def home(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x06, 0x04, 0xFF]))
+
+    def _preset_command(self, operation: int, number: int) -> None:
+        """Sony VISCA labels presets from 1; the packet carries number minus one."""
+        if not 1 <= int(number) <= self.MAX_PRESET_NUMBER:
+            raise ValueError(f"VISCA preset must be 1–{self.MAX_PRESET_NUMBER}.")
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x3F, operation, int(number) - 1, 0xFF]))
+
+    def preset_clear(self, number: int) -> None:
+        self._preset_command(0x00, number)
+
+    def preset_save(self, number: int) -> None:
+        self._preset_command(0x01, number)
+
+    def preset_recall(self, number: int) -> None:
+        self._preset_command(0x02, number)
 
     def inquiry_power(self) -> bool | None:
         payload = self._send_inquiry(bytes([0x81, 0x09, 0x04, 0x00, 0xFF]))

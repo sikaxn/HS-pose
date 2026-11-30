@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import asdict, replace
+from uuid import uuid4
 
 from PyQt5 import QtCore, QtGui, QtWidgets
 
 from hs_pose.multi_visca import (
-    LEGACY_BUTTON_FIELDS, JoystickMapping, TrackingSettings, farmstick_mapping,
+    Camera, ControllerProfile, LEGACY_BUTTON_FIELDS, MAX_VISCA_PRESET,
+    PRESET_SLOTS, JoystickMapping, TrackingSettings, farmstick_mapping,
 )
+from hs_pose.constants import DEFAULT_VISCA_PORT
+from hs_pose.ui.api_settings_dialog import ApiSettingsDialog
+from hs_pose.ui.companion_settings_dialog import CompanionSettingsDialog
 from hs_pose.ui.controller_map_dialog import AXIS_BINDINGS, InputLearner
 
 
@@ -43,6 +48,12 @@ ACTION_GROUPS = (
         ("target_confirm", "Track selected person"),
         ("tracking_release", "Release tracking"),
     )),
+    ("Presets", (
+        ("preset_a", "Recall preset A"), ("preset_b", "Recall preset B"),
+        ("preset_c", "Recall preset C"), ("preset_d", "Recall preset D"),
+        ("preset_save", "Arm / cancel preset save"),
+        ("preset_clear", "Arm / cancel preset clear"),
+    )),
     ("Production", (
         ("switch_camera", "Switch selected camera to program"),
         ("switch_mode", "Toggle CUT / TRANSITION"),
@@ -64,24 +75,34 @@ HOLD_ACTIONS = frozenset({
 
 
 class ControlSettingsDialog(QtWidgets.QDialog):
-    companion_requested = QtCore.pyqtSignal()
-    api_requested = QtCore.pyqtSignal()
-    camera_requested = QtCore.pyqtSignal()
     reset_face_requested = QtCore.pyqtSignal()
+    test_camera_requested = QtCore.pyqtSignal(object)
 
     def __init__(
         self, mapping: JoystickMapping, tracking: TrackingSettings,
         view: dict[str, bool], parent: QtWidgets.QWidget | None = None,
+        profile: ControllerProfile | None = None, companion_status: dict | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Settings")
+        self.setWindowTitle("Options")
         self.setModal(True)
         self.resize(1180, 800)
         self.setMinimumSize(920, 620)
         self._source_mapping = mapping
+        self.profile = profile or ControllerProfile()
         self.mapping_result: JoystickMapping | None = None
         self.tracking_result: TrackingSettings | None = None
         self.view_result: dict[str, bool] | None = None
+        self.cameras_result: list[Camera] | None = None
+        self.api_result: dict | None = None
+        self.companion_result = None
+        self.home_method_result: str | None = None
+        self.home_preset_result: int | None = None
+        self.preset_slots_result: dict[str, dict[str, int]] | None = None
+        self._preset_values = {
+            camera_id: dict(slots) for camera_id, slots in self.profile.preset_slots.items()
+        }
+        self._preset_current_camera: str | None = None
         self._axis_widgets: dict[str, tuple[QtWidgets.QSpinBox, QtWidgets.QCheckBox]] = {}
         self._button_slots: dict[str, list[QtWidgets.QSpinBox]] = {}
         self._button_widgets: dict[str, QtWidgets.QSpinBox] = {}
@@ -93,7 +114,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         self._last_buttons: list[bool] | None = None
 
         root = QtWidgets.QVBoxLayout(self)
-        heading = QtWidgets.QLabel("CONTROL SETTINGS")
+        heading = QtWidgets.QLabel("OPTIONS")
         heading.setObjectName("settingsHeading")
         root.addWidget(heading)
         content = QtWidgets.QHBoxLayout()
@@ -104,13 +125,24 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         content.addWidget(self.page_list)
         content.addWidget(self.stack, 1)
 
+        self._add_page("Cameras", self._build_cameras_page())
         self._add_page("Analog axes", self._build_axes_page())
         for group, rows in ACTION_GROUPS:
             self._add_page(group, self._build_button_page(group, rows))
+        self._add_page("Preset numbers", self._build_preset_numbers_page())
         self._add_page("Keyboard", self._build_keyboard_page())
         self._add_page("Display", self._build_display_page(view))
-        self._add_page("Connections", self._build_connections_page())
-        self.page_list.currentRowChanged.connect(self.stack.setCurrentIndex)
+        self.api_page = ApiSettingsDialog(self.profile, self)
+        self.api_page.setWindowFlags(QtCore.Qt.Widget)
+        self.api_page.findChild(QtWidgets.QDialogButtonBox).hide()
+        self._add_page("HTTP API", self.api_page)
+        self.companion_page = CompanionSettingsDialog(
+            self.profile.companion, self.profile.cameras, companion_status, self,
+        )
+        self.companion_page.setWindowFlags(QtCore.Qt.Widget)
+        self.companion_page.findChild(QtWidgets.QDialogButtonBox).hide()
+        self._add_page("Companion", self.companion_page)
+        self.page_list.currentRowChanged.connect(self._show_page)
         self.page_list.setCurrentRow(0)
 
         footer = QtWidgets.QHBoxLayout()
@@ -142,8 +174,12 @@ class ControlSettingsDialog(QtWidgets.QDialog):
             QGroupBox { background: #2C3037; border: 1px solid #44505F; border-radius: 7px; margin-top: 12px;
                         padding: 8px; font-weight: bold; }
             QGroupBox::title { subcontrol-origin: margin; left: 10px; padding: 0 4px; }
-            QSpinBox, QComboBox, QKeySequenceEdit { background: #1B1D22; color: #F2F2F2;
+            QSpinBox, QComboBox, QKeySequenceEdit, QLineEdit { background: #1B1D22; color: #F2F2F2;
                 border: 1px solid #44505F; border-radius: 4px; padding: 5px; }
+            QTableWidget { background: #1B1D22; alternate-background-color: #24272D;
+                color: #F2F2F2; gridline-color: #44505F; }
+            QHeaderView::section { background: #343942; color: #F2F2F2;
+                border: 1px solid #44505F; padding: 6px; }
             QKeySequenceEdit QLineEdit { background: #1B1D22; color: #F2F2F2;
                 border: none; selection-background-color: #3B76B4; }
             QPushButton { background: #343942; color: #F2F2F2; border: 1px solid #52606D;
@@ -152,10 +188,22 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         """)
         self.set_mapping(mapping)
         self._set_tracking(tracking)
+        self._refresh_preset_camera_choices()
 
     def _add_page(self, label: str, widget: QtWidgets.QWidget) -> None:
         self.page_list.addItem(label)
         self.stack.addWidget(widget)
+
+    def _show_page(self, index: int) -> None:
+        if index == self._page_index("Companion"):
+            self._sync_companion_cameras()
+        self.stack.setCurrentIndex(index)
+
+    def _sync_companion_cameras(self) -> None:
+        self.companion_page.sync_cameras([
+            (camera_id, self.camera_table.cellWidget(row, 0).text().strip() or f"Camera {row + 1}")
+            for row, camera_id in enumerate(self._camera_ids)
+        ])
 
     @staticmethod
     def _axis_spin(maximum: int) -> QtWidgets.QSpinBox:
@@ -184,6 +232,192 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         layout.setSpacing(10)
         scroll.setWidget(content)
         return scroll, layout
+
+    def _build_cameras_page(self) -> QtWidgets.QWidget:
+        page, layout = self._scroll_page()
+        hint = QtWidgets.QLabel(
+            "Configure up to four cameras here. Preview and VISCA connections update when you save Options."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        self.camera_table = QtWidgets.QTableWidget(0, 4)
+        self.camera_table.setHorizontalHeaderLabels((
+            "Name", "VISCA IPv4 address", "UDP port", "RTSP preview URL",
+        ))
+        self.camera_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        self.camera_table.setMinimumHeight(230)
+        header = self.camera_table.horizontalHeader()
+        for column in (0, 1, 2):
+            header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(3, QtWidgets.QHeaderView.Stretch)
+        self._camera_ids: list[str] = []
+        for camera in self.profile.cameras[:4]:
+            self._append_camera_row(camera)
+        layout.addWidget(self.camera_table)
+        buttons = QtWidgets.QHBoxLayout()
+        add = QtWidgets.QPushButton("Add camera")
+        remove = QtWidgets.QPushButton("Remove selected camera")
+        check = QtWidgets.QPushButton("Check selected camera")
+        add.clicked.connect(self._add_camera_row)
+        remove.clicked.connect(self._remove_camera_row)
+        check.clicked.connect(self._request_camera_test)
+        buttons.addWidget(add)
+        buttons.addWidget(remove)
+        buttons.addWidget(check)
+        buttons.addStretch()
+        layout.addLayout(buttons)
+        layout.addStretch()
+        return page
+
+    def _append_camera_row(self, camera: Camera | None) -> None:
+        row = self.camera_table.rowCount()
+        self.camera_table.insertRow(row)
+        self._camera_ids.append(camera.id if camera else uuid4().hex)
+        name = QtWidgets.QLineEdit(camera.name if camera else "")
+        host = QtWidgets.QLineEdit(camera.host if camera else "")
+        port = QtWidgets.QSpinBox()
+        port.setRange(1, 65535)
+        port.setValue(camera.port if camera else DEFAULT_VISCA_PORT)
+        rtsp = QtWidgets.QLineEdit(camera.rtsp_url if camera else "")
+        rtsp.setPlaceholderText("rtsp://camera-ip:554/live/av0")
+        for column, widget in enumerate((name, host, port, rtsp)):
+            self.camera_table.setCellWidget(row, column, widget)
+        name.textChanged.connect(lambda _text: self._refresh_preset_camera_choices())
+        host.textChanged.connect(lambda text, edit=rtsp: self._suggest_camera_rtsp(edit, text))
+        if row == 0:
+            self.camera_table.selectRow(0)
+
+    @staticmethod
+    def _suggest_camera_rtsp(edit: QtWidgets.QLineEdit, host: str) -> None:
+        previous = edit.property("suggestedRtsp") or ""
+        if edit.text().strip() and edit.text() != previous:
+            return
+        suggested = f"rtsp://{host.strip()}:554/live/av0" if host.strip() else ""
+        edit.setProperty("suggestedRtsp", suggested)
+        edit.setText(suggested)
+
+    def _add_camera_row(self) -> None:
+        if self.camera_table.rowCount() >= 4:
+            self.learn_status.setText("The camera desk supports up to four cameras.")
+            return
+        self._append_camera_row(None)
+        self.camera_table.selectRow(self.camera_table.rowCount() - 1)
+        self._refresh_preset_camera_choices()
+
+    def _remove_camera_row(self) -> None:
+        row = self.camera_table.currentRow()
+        if row < 0:
+            return
+        camera_id = self._camera_ids.pop(row)
+        self.camera_table.removeRow(row)
+        self._preset_values.pop(camera_id, None)
+        if self.camera_table.rowCount():
+            self.camera_table.selectRow(min(row, self.camera_table.rowCount() - 1))
+        self._refresh_preset_camera_choices()
+
+    def _request_camera_test(self) -> None:
+        row = self.camera_table.currentRow()
+        if row < 0:
+            self.learn_status.setText("Select a camera row to check.")
+            return
+        try:
+            camera = self._camera_at_row(row)
+        except ValueError as exc:
+            self.learn_status.setText(f"Camera {row + 1}: {exc}")
+            return
+        self.test_camera_requested.emit(camera)
+
+    def _camera_at_row(self, row: int) -> Camera:
+        return Camera(
+            id=self._camera_ids[row],
+            name=self.camera_table.cellWidget(row, 0).text().strip(),
+            host=self.camera_table.cellWidget(row, 1).text().strip(),
+            port=self.camera_table.cellWidget(row, 2).value(),
+            rtsp_url=self.camera_table.cellWidget(row, 3).text().strip(),
+        )
+
+    def _collect_cameras(self) -> list[Camera]:
+        cameras = []
+        for row, camera_id in enumerate(self._camera_ids):
+            try:
+                cameras.append(self._camera_at_row(row))
+            except ValueError as exc:
+                self.page_list.setCurrentRow(self._page_index("Cameras"))
+                raise ValueError(f"Camera {row + 1}: {exc}") from exc
+        return cameras
+
+    def _build_preset_numbers_page(self) -> QtWidgets.QWidget:
+        page, layout = self._scroll_page()
+        hint = QtWidgets.QLabel(
+            "A–D are four quick slots. Choose the actual VISCA preset number for each camera. "
+            "The Save and Clear buttons on the control palette arm the next A–D press."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        home = QtWidgets.QGroupBox("Home button")
+        home_form = QtWidgets.QFormLayout(home)
+        self.home_method = QtWidgets.QComboBox()
+        self.home_method.addItem("Send VISCA Home", "visca_home")
+        self.home_method.addItem("Recall a preset", "preset")
+        self.home_method.setCurrentIndex(
+            max(0, self.home_method.findData(self.profile.home_method))
+        )
+        self.home_preset = QtWidgets.QSpinBox()
+        self.home_preset.setRange(1, MAX_VISCA_PRESET)
+        self.home_preset.setValue(self.profile.home_preset)
+        self.home_method.currentIndexChanged.connect(
+            lambda: self.home_preset.setEnabled(self.home_method.currentData() == "preset")
+        )
+        self.home_preset.setEnabled(self.profile.home_method == "preset")
+        home_form.addRow("Method", self.home_method)
+        home_form.addRow("Preset number", self.home_preset)
+        layout.addWidget(home)
+        group = QtWidgets.QGroupBox("Camera preset slots")
+        form = QtWidgets.QFormLayout(group)
+        self.preset_camera = QtWidgets.QComboBox()
+        self.preset_camera.currentIndexChanged.connect(self._change_preset_camera)
+        form.addRow("Camera", self.preset_camera)
+        self.preset_spins = {}
+        for slot in PRESET_SLOTS:
+            spin = QtWidgets.QSpinBox()
+            spin.setRange(1, MAX_VISCA_PRESET)
+            form.addRow(f"Preset {slot}", spin)
+            self.preset_spins[slot] = spin
+        layout.addWidget(group)
+        layout.addStretch()
+        return page
+
+    def _save_preset_editor(self) -> None:
+        if self._preset_current_camera is not None:
+            self._preset_values[self._preset_current_camera] = {
+                slot: spin.value() for slot, spin in self.preset_spins.items()
+            }
+
+    def _change_preset_camera(self, _index: int) -> None:
+        self._save_preset_editor()
+        camera_id = self.preset_camera.currentData()
+        self._preset_current_camera = camera_id
+        for index, (slot, spin) in enumerate(self.preset_spins.items(), 1):
+            spin.setEnabled(camera_id is not None)
+            spin.setValue(self._preset_values.get(camera_id, {}).get(slot, index))
+
+    def _refresh_preset_camera_choices(self) -> None:
+        if not hasattr(self, "preset_camera"):
+            return
+        self._save_preset_editor()
+        previous = self._preset_current_camera
+        with QtCore.QSignalBlocker(self.preset_camera):
+            self.preset_camera.clear()
+            for row, camera_id in enumerate(self._camera_ids):
+                name = self.camera_table.cellWidget(row, 0).text().strip()
+                self.preset_camera.addItem(name or f"Camera {row + 1}", camera_id)
+            selected = self.preset_camera.findData(previous)
+            self.preset_camera.setCurrentIndex(selected if selected >= 0 else 0)
+        self._preset_current_camera = None
+        self._change_preset_camera(self.preset_camera.currentIndex())
+
+    def _page_index(self, name: str) -> int:
+        return self.page_list.row(self.page_list.findItems(name, QtCore.Qt.MatchExactly)[0])
 
     def _build_axes_page(self) -> QtWidgets.QWidget:
         page, layout = self._scroll_page()
@@ -295,28 +529,15 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         page, layout = self._scroll_page()
         display = QtWidgets.QGroupBox("Camera desk")
         form = QtWidgets.QVBoxLayout(display)
-        self.show_sidebar = QtWidgets.QCheckBox("Show camera sidebar")
-        self.show_controls = QtWidgets.QCheckBox("Show control buttons")
+        self.show_controls = QtWidgets.QCheckBox("Show control palette on the right")
         self.show_empty_cameras = QtWidgets.QCheckBox("Show unused camera slots")
-        for key, widget in (("show_sidebar", self.show_sidebar),
-                            ("show_controls", self.show_controls),
-                            ("show_empty_cameras", self.show_empty_cameras)):
+        self.preview_logging = QtWidgets.QCheckBox("Record preview diagnostics log and glitch images")
+        for key, widget in (("show_controls", self.show_controls),
+                            ("show_empty_cameras", self.show_empty_cameras),
+                            ("preview_logging_enabled", self.preview_logging)):
             widget.setChecked(bool(view.get(key, False)))
             form.addWidget(widget)
         layout.addWidget(display)
-        layout.addStretch()
-        return page
-
-    def _build_connections_page(self) -> QtWidgets.QWidget:
-        page, layout = self._scroll_page()
-        for label, signal in (
-            ("Edit selected camera", self.camera_requested),
-            ("Companion settings", self.companion_requested),
-            ("HTTP API settings", self.api_requested),
-        ):
-            button = QtWidgets.QPushButton(label)
-            button.clicked.connect(lambda _checked=False, signal=signal: signal.emit())
-            layout.addWidget(button)
         layout.addStretch()
         return page
 
@@ -463,7 +684,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         for action, sequence in mapping.keyboard_shortcuts.items():
             parsed = QtGui.QKeySequence(sequence)
             if parsed.count() > 1:
-                self.page_list.setCurrentRow(self.page_list.count() - 3)
+                self.page_list.setCurrentRow(self._page_index("Keyboard"))
                 self.learn_status.setText("Use one key combination per action.")
                 return
             if sequence:
@@ -475,6 +696,36 @@ class ControlSettingsDialog(QtWidgets.QDialog):
                     )
                     return
                 shortcuts[normalized] = action
+        try:
+            cameras = self._collect_cameras()
+        except ValueError as exc:
+            self.learn_status.setText(str(exc))
+            return
+        if (self.api_page.enabled.isChecked() and self.api_page.scope.currentData() == "0.0.0.0"
+                and len(self.api_page.token.text()) < 16):
+            self.page_list.setCurrentRow(self._page_index("HTTP API"))
+            self.learn_status.setText("A LAN HTTP API needs a bearer token of at least 16 characters.")
+            return
+        self._sync_companion_cameras()
+        self.companion_page.config_result = None
+        self.companion_page._save()
+        if self.companion_page.config_result is None:
+            self.page_list.setCurrentRow(self._page_index("Companion"))
+            return
+        self._save_preset_editor()
+        self.cameras_result = cameras
+        self.api_result = {
+            "enabled": self.api_page.enabled.isChecked(),
+            "host": self.api_page.scope.currentData(),
+            "port": self.api_page.port.value(),
+            "token": self.api_page.token.text(),
+        }
+        self.companion_result = self.companion_page.config_result
+        self.home_method_result = str(self.home_method.currentData())
+        self.home_preset_result = self.home_preset.value()
+        self.preset_slots_result = {
+            camera.id: self._preset_values.get(camera.id, {}) for camera in cameras
+        }
         self.mapping_result = mapping
         self.tracking_result = TrackingSettings(
             use_face=self.use_face.isChecked(),
@@ -484,8 +735,8 @@ class ControlSettingsDialog(QtWidgets.QDialog):
             use_zoom=self.use_zoom.isChecked(),
         )
         self.view_result = {
-            "show_sidebar": self.show_sidebar.isChecked(),
             "show_controls": self.show_controls.isChecked(),
             "show_empty_cameras": self.show_empty_cameras.isChecked(),
+            "preview_logging_enabled": self.preview_logging.isChecked(),
         }
         self.accept()
