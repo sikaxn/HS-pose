@@ -52,7 +52,7 @@ If `visca_cameras.json` exists at build time, the ZIP includes a starter copy wi
 ## Use
 
 1. Open **Options → Cameras** to configure up to **four cameras** with an IPv4 address, VISCA UDP port, and RTSP preview URL. The default VISCA port is **52381**. On first launch, the controller imports the matching VISCA address and RTSP URL from the existing `config.json`. New cameras suggest `rtsp://<camera-ip>:554/live/av0`; edit the path if needed. The local profile already includes `10.0.0.181` and `10.0.0.177`. Camera checking is also on this page.
-2. All configured preview tiles remain live. Three cameras appear in one row. The **blue border** marks the camera controlled by the joystick and manual buttons. Click a preview or use **Ctrl+1** through **Ctrl+4**. Large active, motion, tally, AF/iris, preview FPS, and AI status indicators sit below each video. **IRIS ?** means the camera did not report a usable exposure mode, or it reported Bright mode, which does not unambiguously identify iris control.
+2. All configured preview tiles remain live. Three cameras appear in one row. The **blue border** marks the camera controlled by the joystick and manual buttons. Click a preview or use **Ctrl+1** through **Ctrl+4**. Large active, motion, tally, AF, iris/gain, preview FPS, and AI status indicators sit below each video. **IRIS ? / GAIN ?** means the camera did not report a usable exposure mode, or it reported Bright mode, which does not unambiguously identify iris or gain control.
 3. Select a USB joystick. Open **Options** to assign axes, up to five physical buttons per action, and keyboard shortcuts. Button slots display the physical button number starting at **1**; **Off** leaves a slot unassigned. For an analog axis, click Learn and move in the requested direction; the app detects the axis and polarity. Every analog axis has an **Invert** option. The Movement page also accepts button alternatives for pan, tilt, zoom, and fast/slow PTZ speed. Button Learn captures the next new press. Options stops the selected camera while it captures inputs; other cameras already moving continue.
 4. Switching cameras leaves the previous camera moving. If the joystick is outside its mapped deadzone when you select a camera, **CENTER JOYSTICK · PTZ PROTECTED** appears above the previews and below the selected video. Center the stick, then move it again to take control. Centering alone does not stop existing motion. Each moving preview shows **MOVING**. Map separate joystick buttons for **Stop selected**, **Stop camera 1–4**, and **Stop all**. On screen, **STOP CAM** and **Ctrl+Space** stop the selected camera, each tile's **■** stops that camera, and **STOP ALL** stops every camera. A joystick disconnect stops motion owned by that joystick, including deselected cameras. Closing the app stops software controlled cameras.
 
@@ -70,7 +70,7 @@ The **Home button** setting chooses between sending VISCA Home and recalling a n
 
 ### SimTask FarmStick X defaults
 
-The app recognizes this stick and maps the mini-stick vertical axis to zoom and the main Z twist to PTZ speed. Centered Z uses the speed values shown in the main window. The orange wheel reports different button numbers in its two physical modes, so its previous and next actions have two button alternatives in Options. There is no software mode setting. Either wheel signal moves an orange pending selection, and pressing the wheel inward confirms it. The selected camera remains in control until confirmation.
+The app recognizes this stick and maps the mini-stick vertical axis to zoom and the main Z twist to PTZ speed. Centered Z uses the speed values shown in the main window. The thumb wheel reports different direction buttons in Drive and Work modes. Drive mode selects an AI target; Work mode adjusts gain. Button 25 is the same wheel press in both modes, and the physical MODE key is not reported as a numbered button. Move the wheel once after connecting or changing hardware mode before pressing it so the desk knows which action to run.
 
 | Physical control | Action |
 | --- | --- |
@@ -78,16 +78,18 @@ The app recognizes this stick and maps the mini-stick vertical axis to zoom and 
 | Mini-stick up/down | Zoom in/out |
 | Mini-stick press (button 26) | Full wide zoom |
 | Z twist | PTZ speed |
-| Orange wheel up/down | Queue previous/next camera with either reported button number |
-| Orange wheel press (button 25) | Confirm queued camera |
+| Drive wheel up/down (buttons 32 / 33) | Next / previous AI target |
+| Drive wheel press (button 25) | Confirm or release the selected AI target |
+| Work wheel up/down (buttons 38 / 39) | Gain up/down one VISCA step |
+| Work wheel press (button 25) | Run the configured ONE TOUCH action |
 | Button 21 | Home |
 | Button 19 | Toggle autofocus |
-| Buttons 27 / 28 or 34 / 35 | Iris close / open, with AF switched off first |
+| Buttons 27 / 28 or 34 / 35 | Cycle previous / next white balance mode |
 | Buttons 29 / 30 or 36 / 37 | Focus near / far while held, with AF switched off first |
 
-Iris adjustment switches exposure to manual and updates the iris badge immediately. Use **Auto exposure** in the main window to restore automatic exposure. The badge also refreshes from each camera's VISCA exposure mode inquiry. You can change any of these defaults in **Options**, including invert for each analog axis. Older profiles' alternate button numbers migrate into the same action's button slots.
+Gain steps switch exposure to manual and leave autofocus alone. The combined **IRIS / WB / GAIN** badge shows the states reported by each camera. The white balance controls cycle Auto, Indoor, Outdoor, One Push, ATW, and Manual; cameras may support a subset. **ONE TOUCH** defaults to full auto exposure for iris and gain plus a one push white balance measurement. In **Options → One touch**, choose these actions independently and optionally turn autofocus on. Manual iris commands remain assignable in **Options → Lens**. You can also change button and analog axis assignments in **Options**.
 
-Each preview reconnects automatically if its stream drops; its ↻ button retries immediately. Video decoding and AF/iris status inquiries run in background threads, and the window draws the newest frame without loading AI models. The on-screen controls work without a joystick. Hold a direction, zoom, or focus button to move; release it to stop while that camera remains selected. **Options → Cameras → Check selected camera** sends a VISCA power inquiry. The app saves cameras, RTSP URLs, and mappings to the ignored local `visca_cameras.json`, separately from the pose viewer's configuration. An RTSP password in that URL is stored as plain text.
+Each preview reconnects automatically if its stream drops; its ↻ button retries immediately. Video decoding and AF, exposure, and white balance status inquiries run in background threads, and the window draws the newest frame without loading AI models. The on-screen controls work without a joystick. Hold a direction, zoom, or focus button to move; release it to stop while that camera remains selected. **Options → Cameras → Check selected camera** sends a VISCA power inquiry. The app saves cameras, RTSP URLs, and mappings to the ignored local `visca_cameras.json`, separately from the pose viewer's configuration. An RTSP password in that URL is stored as plain text.
 
 On Windows, previews open through GStreamer from startup. It tries NVIDIA and Direct3D 11 hardware decoders before its software decoder. If GStreamer is missing, OpenCV software decoding is used. Turning AI tracking on or off only changes which frames reach the pose model; it does not reconnect or change the preview decoder. The GStreamer path avoids the corrupt frames seen with OpenCV's D3D11 decoder during fast camera motion and CUDA inference. The preview status shows **GPU GStreamer**, **CPU GStreamer**, or **CPU** beside FPS. GStreamer prefers RTSP over TCP and uses a one-frame sink that drops stale frames. OpenCV fallback also uses TCP with low buffering by default; an existing `OPENCV_FFMPEG_CAPTURE_OPTIONS` environment variable overrides its defaults. AI receives a separate, rate-limited 640×360 frame from the selected or tracked cameras.
 

@@ -38,7 +38,11 @@ ACTION_GROUPS = (
         ("home", "Home selected camera"), ("zoom_wide", "Full wide zoom"),
         ("autofocus", "Toggle autofocus"),
         ("iris_close", "Iris close"), ("iris_open", "Iris open"),
-        ("auto_exposure", "Automatic exposure"),
+        ("wb_previous", "Previous white balance mode"),
+        ("wb_next", "Next white balance mode"),
+        ("gain_up", "Gain up · Work wheel"),
+        ("gain_down", "Gain down · Work wheel"),
+        ("auto_exposure", "One touch · Work wheel press"),
         ("focus_near", "Focus near · hold"),
         ("focus_far", "Focus far · hold"),
     )),
@@ -93,6 +97,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         self.mapping_result: JoystickMapping | None = None
         self.tracking_result: TrackingSettings | None = None
         self.ai_startup_result: bool | None = None
+        self.one_touch_result: dict[str, object] | None = None
         self.view_result: dict[str, bool] | None = None
         self.cameras_result: list[Camera] | None = None
         self.api_result: dict | None = None
@@ -130,6 +135,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         self._add_page("Analog axes", self._build_axes_page())
         for group, rows in ACTION_GROUPS:
             self._add_page(group, self._build_button_page(group, rows))
+        self._add_page("One touch", self._build_one_touch_page())
         self._add_page("Preset numbers", self._build_preset_numbers_page())
         self._add_page("Keyboard", self._build_keyboard_page())
         self._add_page("Display", self._build_display_page(view))
@@ -505,6 +511,34 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         layout.addStretch()
         return page
 
+    def _build_one_touch_page(self) -> QtWidgets.QWidget:
+        page, layout = self._scroll_page()
+        hint = QtWidgets.QLabel(
+            "Choose what the ONE TOUCH button does. The FarmStick Work mode wheel press "
+            "uses this action by default; Drive mode wheel press confirms the selected AI target."
+        )
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+        group = QtWidgets.QGroupBox("One touch actions")
+        form = QtWidgets.QFormLayout(group)
+        self.one_touch_exposure = QtWidgets.QCheckBox("Set iris and gain to automatic exposure")
+        self.one_touch_exposure.setChecked(self.profile.one_touch_auto_exposure)
+        form.addRow(self.one_touch_exposure)
+        self.one_touch_wb = QtWidgets.QComboBox()
+        self.one_touch_wb.addItem("Leave white balance as is", "off")
+        self.one_touch_wb.addItem("Measure once (one push)", "one_push")
+        self.one_touch_wb.addItem("Set continuous auto", "auto")
+        self.one_touch_wb.setCurrentIndex(max(0, self.one_touch_wb.findData(
+            self.profile.one_touch_white_balance
+        )))
+        form.addRow("White balance", self.one_touch_wb)
+        self.one_touch_af = QtWidgets.QCheckBox("Turn autofocus on")
+        self.one_touch_af.setChecked(self.profile.one_touch_autofocus)
+        form.addRow(self.one_touch_af)
+        layout.addWidget(group)
+        layout.addStretch()
+        return page
+
     def _build_keyboard_page(self) -> QtWidgets.QWidget:
         page, layout = self._scroll_page()
         hint = QtWidgets.QLabel(
@@ -689,6 +723,12 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         return JoystickMapping(**values)
 
     def _save(self) -> None:
+        if (not self.one_touch_exposure.isChecked()
+                and self.one_touch_wb.currentData() == "off"
+                and not self.one_touch_af.isChecked()):
+            self.page_list.setCurrentRow(self._page_index("One touch"))
+            self.learn_status.setText("Choose at least one action for ONE TOUCH.")
+            return
         mapping = self._collect_mapping()
         shortcuts = {}
         for action, sequence in mapping.keyboard_shortcuts.items():
@@ -745,6 +785,11 @@ class ControlSettingsDialog(QtWidgets.QDialog):
             use_zoom=self.use_zoom.isChecked(),
         )
         self.ai_startup_result = self.load_ai_on_startup.isChecked()
+        self.one_touch_result = {
+            "one_touch_auto_exposure": self.one_touch_exposure.isChecked(),
+            "one_touch_white_balance": str(self.one_touch_wb.currentData()),
+            "one_touch_autofocus": self.one_touch_af.isChecked(),
+        }
         self.view_result = {
             "show_controls": self.show_controls.isChecked(),
             "show_empty_cameras": self.show_empty_cameras.isChecked(),

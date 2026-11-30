@@ -26,6 +26,8 @@ class DemoCameraState:
         self.zoom_drive = 0.0
         self.focus_mode = "Auto"
         self.exposure_mode = "Full Auto"
+        self.white_balance_mode = "Auto"
+        self.gain_steps = 0
         self.presets: dict[int, tuple[float, float, float]] = {}
 
     def snapshot(self) -> tuple[float, float, float, str, str]:
@@ -116,6 +118,20 @@ class DemoViscaClient:
     def iris_close(self) -> None:
         pass
 
+    def gain_up(self) -> None:
+        with self.state._lock:
+            self.state.gain_steps += 1
+
+    def gain_down(self) -> None:
+        with self.state._lock:
+            self.state.gain_steps -= 1
+
+    def white_balance_mode(self, mode: str) -> None:
+        self.state.white_balance_mode = mode
+
+    def white_balance_one_push(self) -> None:
+        self.state.white_balance_mode = "One Push"
+
     def exposure_manual(self) -> None:
         self.state.exposure_mode = "Manual"
 
@@ -130,6 +146,9 @@ class DemoViscaClient:
 
     def inquiry_exposure_mode(self) -> str:
         return self.state.exposure_mode
+
+    def inquiry_white_balance_mode(self) -> str:
+        return self.state.white_balance_mode
 
 
 class DemoPreviewWorker(threading.Thread):

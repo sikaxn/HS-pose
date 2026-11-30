@@ -1,5 +1,14 @@
 import socket
 
+WHITE_BALANCE_MODES = {
+    "Auto": 0x00,
+    "Indoor": 0x01,
+    "Outdoor": 0x02,
+    "One Push": 0x03,
+    "ATW": 0x04,
+    "Manual": 0x05,
+}
+
 
 class ViscaOverIpClient:
     MAX_PRESET_NUMBER = 100
@@ -77,6 +86,20 @@ class ViscaOverIpClient:
     def iris_close(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x04, 0x0B, 0x03, 0xFF]))
 
+    def gain_up(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x0C, 0x02, 0xFF]))
+
+    def gain_down(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x0C, 0x03, 0xFF]))
+
+    def white_balance_mode(self, mode: str) -> None:
+        if mode not in WHITE_BALANCE_MODES:
+            raise ValueError(f"Unsupported white balance mode: {mode}")
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x35, WHITE_BALANCE_MODES[mode], 0xFF]))
+
+    def white_balance_one_push(self) -> None:
+        self._send_command(bytes([0x81, 0x01, 0x04, 0x10, 0x05, 0xFF]))
+
     def exposure_manual(self) -> None:
         self._send_command(bytes([0x81, 0x01, 0x04, 0x39, 0x03, 0xFF]))
 
@@ -129,6 +152,12 @@ class ViscaOverIpClient:
                 0x0B: "Iris Priority",
                 0x0D: "Bright",
             }.get(payload[2])
+        return None
+
+    def inquiry_white_balance_mode(self) -> str | None:
+        payload = self._send_inquiry(bytes([0x81, 0x09, 0x04, 0x35, 0xFF]))
+        if len(payload) == 4 and payload[:2] == bytes([0x90, 0x50]) and payload[-1] == 0xFF:
+            return next((name for name, code in WHITE_BALANCE_MODES.items() if code == payload[2]), None)
         return None
 
     def inquiry_zoom_position(self) -> int | None:

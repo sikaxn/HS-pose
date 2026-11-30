@@ -139,6 +139,7 @@ class CameraCommandDispatcher:
             allowed = {
                 "home", "zoom_wide", "autofocus_on", "autofocus_off",
                 "exposure_auto", "exposure_manual", "iris_open", "iris_close",
+                "gain_up", "gain_down", "white_balance_mode", "white_balance_one_push",
                 "preset_recall", "preset_save", "preset_clear",
             }
             if not inquiry and name not in allowed:

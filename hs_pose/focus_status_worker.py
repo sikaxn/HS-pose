@@ -14,6 +14,7 @@ from hs_pose.visca_over_ip import ViscaOverIpClient
 class FocusStatusSignals(QtCore.QObject):
     changed = QtCore.pyqtSignal(str, int, object)
     exposure_changed = QtCore.pyqtSignal(str, int, object)
+    white_balance_changed = QtCore.pyqtSignal(str, int, object)
 
 
 class FocusStatusWorker(threading.Thread):
@@ -50,4 +51,10 @@ class FocusStatusWorker(threading.Thread):
                 exposure_mode = None
             if not self._stop_event.is_set():
                 self.signals.exposure_changed.emit(self.camera.id, self.token, exposure_mode)
+            try:
+                white_balance_mode = client.inquiry_white_balance_mode()
+            except (OSError, TimeoutError, ValueError, AttributeError):
+                white_balance_mode = None
+            if not self._stop_event.is_set():
+                self.signals.white_balance_changed.emit(self.camera.id, self.token, white_balance_mode)
             self._stop_event.wait(self._interval)

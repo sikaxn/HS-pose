@@ -1,5 +1,6 @@
 import json
 import os
+from dataclasses import replace
 from pathlib import Path
 import tempfile
 import threading
@@ -35,6 +36,7 @@ class FakeClient:
         self.commands = []
         self.af_mode = "Auto"
         self.exposure_mode = "Full Auto"
+        self.wb_mode = "Auto"
 
     def pan_tilt(self, pan_speed, tilt_speed, pan_dir, tilt_dir):
         self.commands.append(("pan_tilt", pan_speed, tilt_speed, pan_dir, tilt_dir))
@@ -68,6 +70,12 @@ class FakeClient:
     def iris_close(self):
         self.commands.append(("iris_close",))
 
+    def gain_up(self):
+        self.commands.append(("gain_up",))
+
+    def gain_down(self):
+        self.commands.append(("gain_down",))
+
     def exposure_manual(self):
         self.commands.append(("exposure_manual",))
         self.exposure_mode = "Manual"
@@ -78,6 +86,16 @@ class FakeClient:
 
     def inquiry_exposure_mode(self):
         return self.exposure_mode
+
+    def white_balance_mode(self, mode):
+        self.commands.append(("white_balance_mode", mode))
+        self.wb_mode = mode
+
+    def white_balance_one_push(self):
+        self.commands.append(("white_balance_one_push",))
+
+    def inquiry_white_balance_mode(self):
+        return self.wb_mode
 
     def focus_near(self):
         self.commands.append(("focus_near",))
@@ -144,14 +162,22 @@ class TestMotion(unittest.TestCase):
             (mapping.wheel_previous_drive_button, mapping.wheel_next_drive_button,
              mapping.wheel_previous_work_button, mapping.wheel_next_work_button,
              mapping.wheel_confirm_button),
-            (31, 32, 37, 38, 24),
+            (-1, -1, -1, -1, -1),
         )
+        self.assertEqual(mapping.buttons_for("target_previous"), (32,))
+        self.assertEqual(mapping.buttons_for("target_next"), (31,))
+        self.assertEqual(mapping.buttons_for("target_confirm"), (24,))
+        self.assertEqual(mapping.buttons_for("gain_up"), (37,))
+        self.assertEqual(mapping.buttons_for("gain_down"), (38,))
+        self.assertEqual(mapping.buttons_for("auto_exposure"), (24,))
+        self.assertEqual(mapping.buttons_for("wb_previous"), (26, 33))
+        self.assertEqual(mapping.buttons_for("wb_next"), (27, 34))
         self.assertEqual((mapping.autofocus_toggle_button, mapping.iris_close_button,
                           mapping.iris_open_button, mapping.focus_near_button,
-                          mapping.focus_far_button), (18, 33, 34, 35, 36))
+                          mapping.focus_far_button), (18, -1, -1, 35, 36))
         self.assertEqual((mapping.iris_close_drive_button, mapping.iris_open_drive_button,
                           mapping.focus_near_drive_button, mapping.focus_far_drive_button),
-                         (26, 27, 28, 29))
+                         (-1, -1, 28, 29))
 
     def test_five_buttons_can_share_an_action_and_drive_analog_direction(self):
         mapping = JoystickMapping(
@@ -436,6 +462,10 @@ class TestTransport(unittest.TestCase):
             client.autofocus_off()
             client.exposure_manual()
             client.iris_open()
+            client.gain_up()
+            client.gain_down()
+            client.white_balance_mode("One Push")
+            client.white_balance_one_push()
             client.focus_near()
             client.focus_stop()
             client.zoom_wide()
@@ -443,6 +473,8 @@ class TestTransport(unittest.TestCase):
         self.assertEqual(payloads, [
             bytes.fromhex(text) for text in (
                 "81 01 04 38 03 FF", "81 01 04 39 03 FF", "81 01 04 0B 02 FF",
+                "81 01 04 0C 02 FF", "81 01 04 0C 03 FF",
+                "81 01 04 35 03 FF", "81 01 04 10 05 FF",
                 "81 01 04 08 03 FF", "81 01 04 08 00 FF", "81 01 04 47 00 00 00 00 FF",
             )
         ])
@@ -474,6 +506,15 @@ class TestTransport(unittest.TestCase):
             ) as inquiry:
                 self.assertEqual(client.inquiry_exposure_mode(), expected)
                 inquiry.assert_called_once_with(bytes.fromhex("81 09 04 39 FF"))
+
+    def test_white_balance_mode_inquiry(self):
+        client = ViscaOverIpClient("127.0.0.1")
+        for code, expected in ((0, "Auto"), (3, "One Push"), (4, "ATW"), (5, "Manual"), (0x7F, None)):
+            with self.subTest(code=code), patch.object(
+                client, "_send_inquiry", return_value=bytes([0x90, 0x50, code, 0xFF])
+            ) as inquiry:
+                self.assertEqual(client.inquiry_white_balance_mode(), expected)
+                inquiry.assert_called_once_with(bytes.fromhex("81 09 04 35 FF"))
 
 
 class TestPreviewWorker(unittest.TestCase):
@@ -769,12 +810,18 @@ class TestProfileAndUi(unittest.TestCase):
                 mapping=JoystickMapping(zoom_axis=2, preview_glitch_button=7),
                 api_enabled=True, api_host="0.0.0.0", api_port=9000, api_token="test-token",
                 load_ai_on_startup=True,
+                one_touch_auto_exposure=False, one_touch_white_balance="auto",
+                one_touch_autofocus=True,
             )
             save_profile(profile, path)
             loaded = load_profile(path)
             self.assertEqual(loaded.cameras, profile.cameras)
             self.assertEqual(loaded.mapping.zoom_axis, 2)
             self.assertTrue(loaded.load_ai_on_startup)
+            self.assertEqual(
+                (loaded.one_touch_auto_exposure, loaded.one_touch_white_balance,
+                 loaded.one_touch_autofocus), (False, "auto", True),
+            )
             self.assertEqual(
                 (loaded.api_enabled, loaded.api_host, loaded.api_port, loaded.api_token),
                 (True, "0.0.0.0", 9000, "test-token"),
@@ -793,14 +840,66 @@ class TestProfileAndUi(unittest.TestCase):
                 mapping=farmstick_mapping(), farmstick_controls_configured=True
             ), path)
             data = json.loads(path.read_text())
-            del data["mapping"]["iris_close_drive_button"]
+            del data["mapping"]["wb_previous_drive_button"]
             del data["mapping"]["focus_far_drive_button"]
-            data["mapping"]["iris_open_drive_button"] = -1
+            data["mapping"]["wb_next_drive_button"] = -1
             path.write_text(json.dumps(data))
             mapping = load_profile(path).mapping
-            self.assertEqual(mapping.iris_close_drive_button, 26)
+            self.assertEqual(mapping.wb_previous_drive_button, 26)
             self.assertEqual(mapping.focus_far_drive_button, 29)
-            self.assertEqual(mapping.iris_open_drive_button, -1)
+            self.assertEqual(mapping.wb_next_drive_button, -1)
+
+    def test_old_farmstick_wheel_layout_migrates_to_target_and_gain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                mapping=JoystickMapping(
+                    wheel_previous_drive_button=31, wheel_next_drive_button=32,
+                    wheel_previous_work_button=37, wheel_next_work_button=38,
+                    wheel_confirm_button=24,
+                ), farmstick_controls_configured=True,
+            ), path)
+            data = json.loads(path.read_text())
+            for key in (
+                "gain_up_drive_button", "gain_down_drive_button",
+                "gain_up_work_button", "gain_down_work_button", "auto_exposure_button",
+            ):
+                data["mapping"].pop(key)
+            path.write_text(json.dumps(data))
+            mapping = load_profile(path).mapping
+            self.assertEqual(mapping.buttons_for("wheel_previous"), ())
+            self.assertEqual(mapping.buttons_for("target_previous"), (32,))
+            self.assertEqual(mapping.buttons_for("target_next"), (31,))
+            self.assertEqual(mapping.buttons_for("target_confirm"), (24,))
+            self.assertEqual(mapping.buttons_for("gain_up"), (37,))
+            self.assertEqual(mapping.buttons_for("gain_down"), (38,))
+            self.assertEqual(mapping.buttons_for("auto_exposure"), (24,))
+
+            data["mapping"].update({
+                "wheel_previous_drive_button": -1, "wheel_next_drive_button": -1,
+                "wheel_previous_work_button": -1, "wheel_next_work_button": -1,
+                "wheel_confirm_button": -1,
+            })
+            path.write_text(json.dumps(data))
+            mapping = load_profile(path).mapping
+            self.assertEqual(mapping.buttons_for("gain_up"), (37,))
+            self.assertEqual(mapping.buttons_for("gain_down"), (38,))
+            self.assertEqual(mapping.buttons_for("auto_exposure"), (24,))
+
+    def test_old_farmstick_iris_rockers_migrate_to_white_balance(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                mapping=JoystickMapping(
+                    iris_close_button=33, iris_open_button=34,
+                    iris_close_drive_button=26, iris_open_drive_button=27,
+                ), farmstick_controls_configured=True,
+            ), path)
+            mapping = load_profile(path).mapping
+            self.assertEqual(mapping.buttons_for("iris_close"), ())
+            self.assertEqual(mapping.buttons_for("iris_open"), ())
+            self.assertEqual(mapping.buttons_for("wb_previous"), (26, 33))
+            self.assertEqual(mapping.buttons_for("wb_next"), (27, 34))
 
     def test_new_camera_suggests_rtsp_url_but_preserves_custom_path(self):
         profile = ControllerProfile()
@@ -847,7 +946,8 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(window.profile.mapping.zoom_axis, 3)
             self.assertFalse(window.profile.mapping.invert_zoom)
             self.assertEqual(window.profile.mapping.home_button, 9)
-            self.assertEqual(window.profile.mapping.wheel_confirm_button, 24)
+            self.assertEqual(window.profile.mapping.buttons_for("gain_up"), (37,))
+            self.assertEqual(window.profile.mapping.buttons_for("auto_exposure"), (24,))
             window.close()
 
     def test_four_slots_and_lens_badges_are_independent(self):
@@ -867,17 +967,44 @@ class TestProfileAndUi(unittest.TestCase):
             window._on_focus_status("3", token - 1, "Auto")
             self.assertEqual(window._preview_tiles_by_camera["3"].af_label.text(), "AF OFF")
             window._on_exposure_status("3", token, "Iris Priority")
-            self.assertEqual(window._preview_tiles_by_camera["3"].iris_label.text(), "IRIS MANUAL")
+            window._on_white_balance_status("3", token, "One Push")
+            self.assertEqual(window._preview_tiles_by_camera["3"].iris_label.text(), "IRIS MANUAL\nWB ONE PUSH\nGAIN AUTO")
             window._on_exposure_status("3", token - 1, "Full Auto")
-            self.assertEqual(window._preview_tiles_by_camera["3"].iris_label.text(), "IRIS MANUAL")
+            self.assertEqual(window._preview_tiles_by_camera["3"].iris_label.text(), "IRIS MANUAL\nWB ONE PUSH\nGAIN AUTO")
             window._on_exposure_status("4", window._focus_tokens["4"], "Shutter Priority")
-            self.assertEqual(window._preview_tiles_by_camera["4"].iris_label.text(), "IRIS AUTO")
+            window._on_white_balance_status("4", window._focus_tokens["4"], "Auto")
+            self.assertEqual(window._preview_tiles_by_camera["4"].iris_label.text(), "IRIS AUTO\nWB AUTO\nGAIN AUTO")
             window._on_exposure_status("2", window._focus_tokens["2"], "Bright")
-            self.assertEqual(window._preview_tiles_by_camera["2"].iris_label.text(), "IRIS ?")
+            self.assertEqual(window._preview_tiles_by_camera["2"].iris_label.text(), "IRIS ?\nWB ?\nGAIN ?")
             window._select_row(3)
             self.assertEqual(window.router.selected_id, "4")
             self.assertIn("ACTIVE", window._preview_tiles_by_camera["4"].selection_label.text())
             window.close()
+
+    def test_one_touch_uses_selected_actions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            camera = Camera("a", "A", "127.0.0.1")
+            save_profile(ControllerProfile(
+                cameras=[camera], selected_camera_id="a",
+                one_touch_auto_exposure=False,
+                one_touch_white_balance="auto",
+                one_touch_autofocus=True,
+            ), path)
+            client = FakeClient(camera)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=lambda _: client),
+                status_client_factory=lambda _: client,
+            )
+            try:
+                window.exposure_auto_button.click()
+                self.assertEqual(client.commands, [
+                    ("white_balance_mode", "Auto"), ("autofocus_on",),
+                ])
+                self.assertEqual(window._white_balance_modes["a"], "Auto")
+                self.assertEqual(window._af_modes["a"], "Auto")
+            finally:
+                window.close()
 
     def test_view_toggles_hide_panels_and_empty_tiles_and_persist(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -967,9 +1094,10 @@ class TestProfileAndUi(unittest.TestCase):
              "show_empty_cameras": False},
         )
         try:
-            self.assertEqual(dialog.page_list.count(), 14)
-            self.assertEqual(dialog._button_slots["wheel_previous"][0].value(), 32)
-            self.assertEqual(dialog._button_slots["wheel_previous"][1].value(), 38)
+            self.assertEqual(dialog.page_list.count(), 15)
+            self.assertEqual(dialog._button_slots["gain_up"][0].value(), 38)
+            self.assertEqual(dialog._button_slots["gain_up"][1].value(), 0)
+            self.assertEqual(dialog._button_slots["auto_exposure"][0].value(), 25)
             for slot, number in enumerate((3, 5, 7, 9, 11)):
                 dialog._button_slots["pan_right"][slot].setValue(number)
             dialog.receive_input(([0.0] * 5, [False] * 40))
@@ -984,10 +1112,14 @@ class TestProfileAndUi(unittest.TestCase):
             dialog.sensitivity.setValue(74)
             dialog.show_skeleton.setChecked(True)
             dialog.load_ai_on_startup.setChecked(True)
+            dialog.one_touch_exposure.setChecked(False)
+            dialog.one_touch_wb.setCurrentIndex(dialog.one_touch_wb.findData("auto"))
+            dialog.one_touch_af.setChecked(True)
             dialog.show_controls.setChecked(False)
             dialog._save()
             self.assertEqual(dialog.mapping_result.buttons_for("pan_right"), (2, 4, 6, 8, 10))
-            self.assertEqual(dialog.mapping_result.buttons_for("wheel_previous"), (31, 37))
+            self.assertEqual(dialog.mapping_result.buttons_for("wheel_previous"), ())
+            self.assertEqual(dialog.mapping_result.buttons_for("gain_up"), (37,))
             self.assertEqual(dialog.mapping_result.buttons_for("home"), (20, 11))
             self.assertEqual(dialog.mapping_result.shortcut_for("home"), "Ctrl+H")
             self.assertTrue(dialog.tracking_result.use_face)
@@ -995,6 +1127,11 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(dialog.tracking_result.sensitivity, 74)
             self.assertTrue(dialog.tracking_result.show_skeleton)
             self.assertTrue(dialog.ai_startup_result)
+            self.assertEqual(dialog.one_touch_result, {
+                "one_touch_auto_exposure": False,
+                "one_touch_white_balance": "auto",
+                "one_touch_autofocus": True,
+            })
             self.assertFalse(dialog.view_result["show_controls"])
         finally:
             dialog.close()
@@ -1617,9 +1754,14 @@ class TestProfileAndUi(unittest.TestCase):
     def test_farmstick_wheel_queues_in_both_modes_and_click_confirms(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cameras.json"
+            selection_mapping = replace(farmstick_mapping(), button_bindings={
+                "wheel_previous": (32, 38), "wheel_next": (31, 37),
+                "wheel_confirm": (24,), "gain_up": (), "gain_down": (),
+                "auto_exposure": (),
+            })
             save_profile(ControllerProfile(
                 cameras=[Camera("a", "A", "127.0.0.1"), Camera("b", "B", "127.0.0.2")],
-                selected_camera_id="a", mapping=farmstick_mapping(),
+                selected_camera_id="a", mapping=selection_mapping,
                 farmstick_controls_configured=True,
             ), path)
             joystick = FakeJoystick()
@@ -1665,6 +1807,8 @@ class TestProfileAndUi(unittest.TestCase):
             joystick.reading = ([0.0] * 5, [False] * 39)
             window = ViscaControlWindow(path, joystick, ViscaRouter(client_factory=factory))
             window._poll()
+            window._on_exposure_status("a", window._focus_tokens["a"], "Full Auto")
+            window._on_white_balance_status("a", window._focus_tokens["a"], "Auto")
 
             def tap(index):
                 buttons = [False] * 39
@@ -1674,22 +1818,51 @@ class TestProfileAndUi(unittest.TestCase):
                 joystick.reading = ([0.0] * 5, [False] * 39)
                 window._poll()
 
+            tap(24)  # Shared wheel press is guarded until the hardware mode is known.
+            self.assertFalse(clients)
             tap(18)
             self.assertEqual(clients["a"].af_mode, "Manual")
             self.assertEqual(window._preview_tiles_by_camera["a"].af_label.text(), "AF OFF")
             tap(18)
             self.assertEqual(clients["a"].af_mode, "Auto")
             tap(33)
-            self.assertEqual(clients["a"].commands[-3:], [
-                ("autofocus_off",), ("exposure_manual",), ("iris_close",)
-            ])
-            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS MANUAL")
-            tap(27)  # Same iris rocker in Drive mode.
-            self.assertEqual(clients["a"].commands[-3:], [
-                ("autofocus_off",), ("exposure_manual",), ("iris_open",)
-            ])
+            self.assertEqual(clients["a"].commands[-1], ("white_balance_mode", "Manual"))
+            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS AUTO\nWB MANUAL\nGAIN AUTO")
+            tap(27)  # WB rocker in Drive mode.
+            self.assertEqual(clients["a"].commands[-1], ("white_balance_mode", "Auto"))
             window.exposure_auto_button.click()
-            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS AUTO")
+            self.assertEqual(clients["a"].commands[-3:], [
+                ("exposure_auto",), ("white_balance_mode", "One Push"),
+                ("white_balance_one_push",),
+            ])
+            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS AUTO\nWB ONE PUSH\nGAIN AUTO")
+            self.assertEqual(clients["a"].af_mode, "Auto")
+            before = len(clients["a"].commands)
+            tap(31)  # Drive mode thumb wheel is for AI target selection.
+            tap(24)  # Drive wheel press must not run one touch.
+            self.assertEqual(len(clients["a"].commands), before)
+            tap(30)  # B31 is separate from the physical MODE key.
+            self.assertEqual(window._farmstick_mode, "drive")
+            tap(24)
+            self.assertEqual(len(clients["a"].commands), before)
+            tap(37)  # Work mode thumb wheel up.
+            self.assertEqual(clients["a"].commands[-2:], [
+                ("exposure_manual",), ("gain_up",),
+            ])
+            self.assertEqual(clients["a"].af_mode, "Auto")
+            tap(38)  # Work mode thumb wheel down.
+            self.assertEqual(clients["a"].commands[-1], ("gain_down",))
+            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS MANUAL\nWB ONE PUSH\nGAIN MANUAL")
+            tap(24)  # Work wheel press runs configured one touch actions.
+            self.assertEqual(clients["a"].commands[-3:], [
+                ("exposure_auto",), ("white_balance_mode", "One Push"),
+                ("white_balance_one_push",),
+            ])
+            self.assertEqual(window._preview_tiles_by_camera["a"].iris_label.text(), "IRIS AUTO\nWB ONE PUSH\nGAIN AUTO")
+            window.gain_up_button.click()
+            self.assertEqual(clients["a"].commands[-2:], [
+                ("exposure_manual",), ("gain_up",),
+            ])
             buttons = [False] * 39
             buttons[35] = True
             joystick.reading = ([0.0] * 5, buttons)

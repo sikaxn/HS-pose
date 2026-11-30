@@ -55,6 +55,10 @@ LEGACY_BUTTON_FIELDS = {
     "autofocus": ("autofocus_toggle_button",),
     "iris_close": ("iris_close_button", "iris_close_drive_button"),
     "iris_open": ("iris_open_button", "iris_open_drive_button"),
+    "wb_previous": ("wb_previous_drive_button", "wb_previous_work_button"),
+    "wb_next": ("wb_next_drive_button", "wb_next_work_button"),
+    "gain_up": ("gain_up_drive_button", "gain_up_work_button"),
+    "gain_down": ("gain_down_drive_button", "gain_down_work_button"),
     "auto_exposure": ("auto_exposure_button",),
     "focus_near": ("focus_near_button", "focus_near_drive_button"),
     "focus_far": ("focus_far_button", "focus_far_drive_button"),
@@ -143,6 +147,14 @@ class JoystickMapping:
     iris_open_button: int = -1
     iris_close_drive_button: int = -1
     iris_open_drive_button: int = -1
+    wb_previous_drive_button: int = -1
+    wb_next_drive_button: int = -1
+    wb_previous_work_button: int = -1
+    wb_next_work_button: int = -1
+    gain_up_drive_button: int = -1
+    gain_down_drive_button: int = -1
+    gain_up_work_button: int = -1
+    gain_down_work_button: int = -1
     auto_exposure_button: int = -1
     focus_near_button: int = -1
     focus_far_button: int = -1
@@ -240,6 +252,14 @@ class JoystickMapping:
             iris_open_button=index("iris_open_button", -1, 127),
             iris_close_drive_button=index("iris_close_drive_button", -1, 127),
             iris_open_drive_button=index("iris_open_drive_button", -1, 127),
+            wb_previous_drive_button=index("wb_previous_drive_button", -1, 127),
+            wb_next_drive_button=index("wb_next_drive_button", -1, 127),
+            wb_previous_work_button=index("wb_previous_work_button", -1, 127),
+            wb_next_work_button=index("wb_next_work_button", -1, 127),
+            gain_up_drive_button=index("gain_up_drive_button", -1, 127),
+            gain_down_drive_button=index("gain_down_drive_button", -1, 127),
+            gain_up_work_button=index("gain_up_work_button", -1, 127),
+            gain_down_work_button=index("gain_down_work_button", -1, 127),
             auto_exposure_button=index("auto_exposure_button", -1, 127),
             focus_near_button=index("focus_near_button", -1, 127),
             focus_far_button=index("focus_far_button", -1, 127),
@@ -272,18 +292,30 @@ def farmstick_mapping(base: JoystickMapping | None = None) -> JoystickMapping:
             "zoom_out_button": -1,
             "previous_button": -1,
             "next_button": -1,
-            "wheel_previous_drive_button": 31,
-            "wheel_next_drive_button": 32,
-            "wheel_previous_work_button": 37,
-            "wheel_next_work_button": 38,
-            "wheel_confirm_button": 24,
+            "wheel_previous_drive_button": -1,
+            "wheel_next_drive_button": -1,
+            "wheel_previous_work_button": -1,
+            "wheel_next_work_button": -1,
+            "wheel_confirm_button": -1,
+            "target_next_button": 31,
+            "target_previous_button": 32,
+            "target_confirm_button": 24,
+            "gain_up_drive_button": -1,
+            "gain_down_drive_button": -1,
+            "gain_up_work_button": 37,
+            "gain_down_work_button": 38,
+            "auto_exposure_button": 24,
             "zoom_wide_button": 25,
             "home_button": 20,
             "autofocus_toggle_button": 18,
-            "iris_close_button": 33,
-            "iris_open_button": 34,
-            "iris_close_drive_button": 26,
-            "iris_open_drive_button": 27,
+            "iris_close_button": -1,
+            "iris_open_button": -1,
+            "iris_close_drive_button": -1,
+            "iris_open_drive_button": -1,
+            "wb_previous_drive_button": 26,
+            "wb_next_drive_button": 27,
+            "wb_previous_work_button": 33,
+            "wb_next_work_button": 34,
             "focus_near_button": 35,
             "focus_far_button": 36,
             "focus_near_drive_button": 28,
@@ -342,6 +374,9 @@ class ControllerProfile:
     switch_mode: str = "cut"
     tracking: TrackingSettings = field(default_factory=TrackingSettings)
     load_ai_on_startup: bool = False
+    one_touch_auto_exposure: bool = True
+    one_touch_white_balance: str = "one_push"
+    one_touch_autofocus: bool = False
     home_method: str = "visca_home"
     home_preset: int = 1
     preset_slots: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -437,6 +472,41 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         # Fill mappings added after a FarmStick profile was first saved.
         preset = farmstick_mapping()
         mapping_data = dict(mapping_data)
+        old_mapping = JoystickMapping.from_dict(mapping_data)
+        old_bindings = mapping_data.get("button_bindings", {})
+        bindings = dict(old_bindings) if isinstance(old_bindings, dict) else {}
+        if (set(old_mapping.buttons_for("wheel_previous")) == {31, 37}
+                and set(old_mapping.buttons_for("wheel_next")) == {32, 38}
+                and old_mapping.buttons_for("wheel_confirm") == (24,)):
+            # The former factory wheel layout selected cameras in both modes.
+            # Replace only that exact layout with Drive target selection and Work gain.
+            for action in ("wheel_previous", "wheel_next", "wheel_confirm"):
+                bindings[action] = []
+                for field_name in LEGACY_BUTTON_FIELDS[action]:
+                    mapping_data[field_name] = -1
+            for action, indices in (
+                ("target_previous", (32,)), ("target_next", (31,)),
+                ("target_confirm", (24,)), ("gain_up", (37,)),
+                ("gain_down", (38,)),
+            ):
+                if not old_mapping.buttons_for(action):
+                    bindings[action] = list(indices)
+            one_touch = list(old_mapping.buttons_for("auto_exposure"))
+            if 24 not in one_touch and len(one_touch) < 5:
+                one_touch.append(24)
+            bindings["auto_exposure"] = one_touch
+        if (set(old_mapping.buttons_for("iris_close")) == {26, 33}
+                and set(old_mapping.buttons_for("iris_open")) == {27, 34}
+                and not old_mapping.buttons_for("wb_previous")
+                and not old_mapping.buttons_for("wb_next")):
+            # Previous factory rocker assignments controlled iris.
+            for action in ("iris_close", "iris_open"):
+                bindings[action] = []
+                for field_name in LEGACY_BUTTON_FIELDS[action]:
+                    mapping_data[field_name] = -1
+            bindings["wb_previous"] = [26, 33]
+            bindings["wb_next"] = [27, 34]
+        mapping_data["button_bindings"] = bindings
         for key in (
             "wheel_previous_drive_button", "wheel_next_drive_button",
             "wheel_previous_work_button", "wheel_next_work_button",
@@ -448,6 +518,32 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
             "trigger_switch_button",
         ):
             mapping_data.setdefault(key, getattr(preset, key))
+        existing = JoystickMapping.from_dict(mapping_data)
+        raw_bindings = mapping_data.get("button_bindings", {})
+        explicit_bindings = raw_bindings if isinstance(raw_bindings, dict) else {}
+        claimed: dict[int, set[str]] = {}
+        for action in LEGACY_BUTTON_FIELDS:
+            for index in existing.buttons_for(action):
+                claimed.setdefault(index, set()).add(action)
+        for action, defaults in (
+            ("target_previous", (("target_previous_button", 32),)),
+            ("target_next", (("target_next_button", 31),)),
+            ("target_confirm", (("target_confirm_button", 24),)),
+            ("gain_up", (("gain_up_work_button", 37),)),
+            ("gain_down", (("gain_down_work_button", 38),)),
+            ("auto_exposure", (("auto_exposure_button", 24),)),
+            ("wb_previous", (("wb_previous_drive_button", 26), ("wb_previous_work_button", 33))),
+            ("wb_next", (("wb_next_drive_button", 27), ("wb_next_work_button", 34))),
+        ):
+            if action in explicit_bindings:
+                continue
+            for key, index in defaults:
+                owners = claimed.get(index, set())
+                can_share_press = index == 24 and owners <= {"target_confirm", "auto_exposure"}
+                if not owners or can_share_press:
+                    mapping_data.setdefault(key, index)
+                    if mapping_data[key] == index:
+                        claimed.setdefault(index, set()).add(action)
 
     def speed(key: str, default: int, minimum: int, maximum: int) -> int:
         try:
@@ -496,6 +592,10 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         switch_mode=data.get("switch_mode") if data.get("switch_mode") in ("cut", "transition") else "cut",
         tracking=TrackingSettings.from_dict(data.get("tracking", {})),
         load_ai_on_startup=bool(data.get("load_ai_on_startup", False)),
+        one_touch_auto_exposure=bool(data.get("one_touch_auto_exposure", True)),
+        one_touch_white_balance=data.get("one_touch_white_balance")
+        if data.get("one_touch_white_balance") in ("off", "one_push", "auto") else "one_push",
+        one_touch_autofocus=bool(data.get("one_touch_autofocus", False)),
         home_method=data.get("home_method") if data.get("home_method") in ("visca_home", "preset") else "visca_home",
         home_preset=speed("home_preset", 1, 1, MAX_VISCA_PRESET),
         preset_slots=preset_slots,
@@ -523,6 +623,9 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "switch_mode": profile.switch_mode,
         "tracking": asdict(profile.tracking),
         "load_ai_on_startup": profile.load_ai_on_startup,
+        "one_touch_auto_exposure": profile.one_touch_auto_exposure,
+        "one_touch_white_balance": profile.one_touch_white_balance,
+        "one_touch_autofocus": profile.one_touch_autofocus,
         "home_method": profile.home_method,
         "home_preset": profile.home_preset,
         "preset_slots": profile.preset_slots,

@@ -24,7 +24,7 @@ from hs_pose.http_api import HttpApiServer
 from hs_pose.multi_camera_tracking import POSE_SKELETON, PoseModel, TrackingCoordinator
 from hs_pose.preview_worker import PreviewWorker
 from hs_pose.preview_diagnostics import PreviewDiagnostics
-from hs_pose.visca_over_ip import ViscaOverIpClient
+from hs_pose.visca_over_ip import ViscaOverIpClient, WHITE_BALANCE_MODES
 from hs_pose.ui.control_settings_dialog import ControlSettingsDialog, HOLD_ACTIONS
 from hs_pose.ui.dark_theme import apply_dark_theme
 
@@ -177,12 +177,14 @@ class CameraPreviewTile(QtWidgets.QFrame):
         self.af_label.setAlignment(QtCore.Qt.AlignCenter)
         self.af_label.setStyleSheet("font-size: 13pt; font-weight: bold;")
         self.af_label.setToolTip("Autofocus state reported by the camera")
-        self.iris_label = QtWidgets.QLabel("IRIS ?")
+        self.iris_label = QtWidgets.QLabel("IRIS ?\nWB ?\nGAIN ?")
         self.iris_label.setMinimumWidth(116)
-        self.iris_label.setMinimumHeight(42)
+        self.iris_label.setMinimumHeight(74)
         self.iris_label.setAlignment(QtCore.Qt.AlignCenter)
-        self.iris_label.setStyleSheet("font-size: 13pt; font-weight: bold;")
-        self.iris_label.setToolTip("Iris control state reported by the camera")
+        self.iris_label.setStyleSheet("font-size: 12pt; font-weight: bold;")
+        self.iris_label.setToolTip("Iris, white balance, and gain state reported by the camera")
+        self._exposure_mode: str | None = None
+        self._white_balance_mode: str | None = None
         self.reconnect_button = QtWidgets.QPushButton("↻")
         self.reconnect_button.setToolTip("Reconnect this camera preview")
         self.reconnect_button.setFixedSize(40, 40)
@@ -263,6 +265,7 @@ class CameraPreviewTile(QtWidgets.QFrame):
             self.status_label.setText(message if camera else "Empty slot")
             self.set_af_mode(None)
             self.set_exposure_mode(None)
+            self.set_white_balance_mode(None)
             self.set_moving(False)
             self.preview_widget.set_tracking(None)
             self.set_tally([])
@@ -279,23 +282,39 @@ class CameraPreviewTile(QtWidgets.QFrame):
             self.af_label.setStyleSheet("background: #52606D; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;")
 
     def set_exposure_mode(self, mode: str | None) -> None:
+        self._exposure_mode = mode
+        self._render_lens_badge()
+
+    def set_white_balance_mode(self, mode: str | None) -> None:
+        self._white_balance_mode = mode
+        self._render_lens_badge()
+
+    def _render_lens_badge(self) -> None:
+        mode = self._exposure_mode
         if mode in ("Full Auto", "Shutter Priority"):
-            self.iris_label.setText("IRIS AUTO")
-            color = "#187E58"
-            detail = "Iris is automatic."
-        elif mode in ("Manual", "Iris Priority"):
-            self.iris_label.setText("IRIS MANUAL")
-            color = "#AD5621"
-            detail = "Iris is manually controlled."
+            iris, gain = "AUTO", "AUTO"
+        elif mode == "Iris Priority":
+            iris, gain = "MANUAL", "AUTO"
+        elif mode == "Manual":
+            iris, gain = "MANUAL", "MANUAL"
         else:
-            self.iris_label.setText("IRIS ?")
+            iris, gain = "?", "?"
+        wb = (self._white_balance_mode or "?").upper()
+        if iris == "MANUAL" or gain == "MANUAL" or wb == "MANUAL":
+            color = "#AD5621"
+        elif iris == "?" or wb == "?":
             color = "#52606D"
-            detail = "Iris control cannot be determined from this exposure mode."
+        elif wb in ("AUTO", "ATW"):
+            color = "#187E58"
+        else:
+            color = "#285B91"
+        self.iris_label.setText(f"IRIS {iris}\nWB {wb}\nGAIN {gain}")
         self.iris_label.setStyleSheet(
-            f"background: {color}; color: white; font-weight: bold; font-size: 13pt; border-radius: 3px; padding: 3px;"
+            f"background: {color}; color: white; font-weight: bold; font-size: 12pt; border-radius: 3px; padding: 3px;"
         )
         self.iris_label.setToolTip(
-            f"Exposure mode: {mode or 'unavailable'}. {detail}"
+            f"Exposure mode: {mode or 'unavailable'}. White balance: {self._white_balance_mode or 'unavailable'}. "
+            f"Iris: {iris.lower()}; gain: {gain.lower()}."
         )
 
     def set_selection_state(self, active: bool, pending: bool, stick_protected: bool = False) -> None:
@@ -449,6 +468,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._focus_token = 0
         self._af_modes: dict[str, str | None] = {}
         self._exposure_modes: dict[str, str | None] = {}
+        self._white_balance_modes: dict[str, str | None] = {}
         self._mapping_dialog: ControlSettingsDialog | None = None
         self._devices: list[JoystickDevice] = []
         self._device_index: int | None = None
@@ -456,6 +476,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._last_buttons: list[bool] = []
         self._companion_last_buttons: list[bool] | None = None
         self._connected = False
+        self._farmstick_mode: str | None = None
         self._takeover_pending = True
         self._takeover_axes: list[float] | None = None
         self._takeover_buttons: list[bool] | None = None
@@ -694,17 +715,25 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         manual_layout.addLayout(actions)
 
         lens_actions = QtWidgets.QGridLayout()
-        self.iris_close_button = QtWidgets.QPushButton("Iris −")
-        self.iris_open_button = QtWidgets.QPushButton("Iris +")
-        self.exposure_auto_button = QtWidgets.QPushButton("Auto exposure")
+        self.iris_close_button = QtWidgets.QPushButton("WB ◀")
+        self.iris_open_button = QtWidgets.QPushButton("WB ▶")
+        self.gain_down_button = QtWidgets.QPushButton("Gain −")
+        self.gain_up_button = QtWidgets.QPushButton("Gain +")
+        self.exposure_auto_button = QtWidgets.QPushButton("ONE TOUCH")
+        self.exposure_auto_button.setToolTip("Run the actions selected in Options → One touch")
         self.focus_near_button = QtWidgets.QPushButton("Focus near")
         self.focus_far_button = QtWidgets.QPushButton("Focus far")
         for index, button in enumerate((
-            self.iris_close_button, self.iris_open_button, self.exposure_auto_button,
-            self.focus_near_button, self.focus_far_button,
+            self.iris_close_button, self.iris_open_button,
+            self.gain_down_button, self.gain_up_button,
         )):
             button.setMinimumHeight(36)
             lens_actions.addWidget(button, index // 2, index % 2)
+        self.exposure_auto_button.setMinimumHeight(36)
+        lens_actions.addWidget(self.exposure_auto_button, 2, 0, 1, 2)
+        for column, button in enumerate((self.focus_near_button, self.focus_far_button)):
+            button.setMinimumHeight(36)
+            lens_actions.addWidget(button, 3, column)
         manual_layout.addLayout(lens_actions)
 
         speed_row = QtWidgets.QFormLayout()
@@ -865,9 +894,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.stop_all_button.clicked.connect(self._stop_all_now)
         self.home_button.clicked.connect(lambda: self._send_action("home"))
         self.autofocus_button.clicked.connect(self._toggle_autofocus)
-        self.iris_close_button.clicked.connect(lambda: self._iris_step("close"))
-        self.iris_open_button.clicked.connect(lambda: self._iris_step("open"))
-        self.exposure_auto_button.clicked.connect(lambda: self._send_lens_action("exposure_auto"))
+        self.iris_close_button.clicked.connect(lambda: self._cycle_white_balance(-1))
+        self.iris_open_button.clicked.connect(lambda: self._cycle_white_balance(1))
+        self.gain_down_button.clicked.connect(lambda: self._gain_step("down"))
+        self.gain_up_button.clicked.connect(lambda: self._gain_step("up"))
+        self.exposure_auto_button.clicked.connect(self._one_touch)
         self.focus_near_button.pressed.connect(lambda: self._manual_focus_pressed("near"))
         self.focus_near_button.released.connect(lambda: self._manual_focus_released("near"))
         self.focus_far_button.pressed.connect(lambda: self._manual_focus_pressed("far"))
@@ -933,8 +964,16 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._iris_step("close")
         elif action == "iris_open":
             self._iris_step("open")
+        elif action == "wb_previous":
+            self._cycle_white_balance(-1)
+        elif action == "wb_next":
+            self._cycle_white_balance(1)
+        elif action == "gain_up":
+            self._gain_step("up")
+        elif action == "gain_down":
+            self._gain_step("down")
         elif action == "auto_exposure":
-            self._send_lens_action("exposure_auto")
+            self._one_touch()
         elif action == "target_previous":
             self._cycle_target(-1)
         elif action == "target_next":
@@ -1422,6 +1461,9 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self.profile.home_preset = dialog.home_preset_result
                 self.profile.preset_slots = dialog.preset_slots_result or {}
             self.profile.mapping = dialog.mapping_result
+            if dialog.one_touch_result is not None:
+                for field_name, value in dialog.one_touch_result.items():
+                    setattr(self.profile, field_name, value)
             device = next((item for item in self._devices if item.index == self._device_index), None)
             if device is not None and "simtask farmstick" in device.name.lower():
                 self.profile.farmstick_controls_configured = True
@@ -1613,6 +1655,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self._stop_focus_worker(camera_id)
                 self._af_modes.pop(camera_id, None)
                 self._exposure_modes.pop(camera_id, None)
+                self._white_balance_modes.pop(camera_id, None)
         self._preview_tiles_by_camera = {}
         for slot, tile in enumerate(self.preview_tiles):
             camera = visible[slot] if slot < len(visible) else None
@@ -1625,9 +1668,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self._stop_focus_worker(camera.id)
                 self._af_modes[camera.id] = None
                 self._exposure_modes[camera.id] = None
+                self._white_balance_modes[camera.id] = None
                 self._start_focus_worker(camera)
             tile.set_af_mode(self._af_modes.get(camera.id))
             tile.set_exposure_mode(self._exposure_modes.get(camera.id))
+            tile.set_white_balance_mode(self._white_balance_modes.get(camera.id))
             if (
                 camera.id not in self._preview_tokens_by_camera
                 or self._preview_urls_by_camera.get(camera.id) != camera.rtsp_url
@@ -1645,6 +1690,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         worker = FocusStatusWorker(camera, token, client_factory=self._status_client_factory)
         worker.signals.changed.connect(self._on_focus_status)
         worker.signals.exposure_changed.connect(self._on_exposure_status)
+        worker.signals.white_balance_changed.connect(self._on_white_balance_status)
         self._focus_tokens[camera.id] = token
         self._focus_workers[camera.id] = worker
         worker.start()
@@ -1676,6 +1722,17 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         tile = self._preview_tiles_by_camera.get(camera_id)
         if tile is not None:
             tile.set_exposure_mode(mode)
+
+    def _on_white_balance_status(self, camera_id: str, token: int, mode: str | None) -> None:
+        if self._focus_tokens.get(camera_id) != token:
+            return
+        self._set_white_balance_mode(camera_id, mode)
+
+    def _set_white_balance_mode(self, camera_id: str, mode: str | None) -> None:
+        self._white_balance_modes[camera_id] = mode
+        tile = self._preview_tiles_by_camera.get(camera_id)
+        if tile is not None:
+            tile.set_white_balance_mode(mode)
 
     def _restart_camera_preview(self, camera_id: str) -> None:
         self._stop_camera_preview(camera_id)
@@ -2050,6 +2107,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._last_buttons = []
             self._companion_last_buttons = None
             self._connected = False
+            self._farmstick_mode = None
             self._clear_stick_protection()
             self._arm_takeover()
         device = next((item for item in self._devices if item.index == new_index), None)
@@ -2076,6 +2134,15 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self.profile.joystick_guid = ""
         self._save_profile()
 
+    def _observe_farmstick_mode(self, device: JoystickDevice | None, buttons: list[bool]) -> None:
+        if device is None or "simtask farmstick" not in device.name.lower():
+            return
+        # The physical MODE key is not a numbered SDL button. B31 is separate.
+        drive_active = any(button_down(buttons, i) for i in (26, 27, 28, 29, 31, 32))
+        work_active = any(button_down(buttons, i) for i in (33, 34, 35, 36, 37, 38))
+        if drive_active != work_active:
+            self._farmstick_mode = "drive" if drive_active else "work"
+
     def _poll(self) -> None:
         self._sync_dispatcher_state()
         reading = self.joystick.poll(self._device_index) if self._device_index is not None else None
@@ -2092,6 +2159,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 except OSError as exc:
                     self.statusBar().showMessage(f"Camera stop failed after joystick disconnect: {exc}")
                 self._connected = False
+                self._farmstick_mode = None
                 self._last_axes = []
                 self._last_buttons = []
                 self._clear_stick_protection()
@@ -2103,6 +2171,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
 
         axes, buttons = reading
         device = next((item for item in self._devices if item.index == self._device_index), None)
+        self._observe_farmstick_mode(device, buttons)
         if self._mapping_dialog is not None:
             self._mapping_dialog.receive_input(reading)
             self._last_axes = axes
@@ -2120,8 +2189,22 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         def pressed_edge(index: int) -> bool:
             return button_down(buttons, index) and not button_down(self._last_buttons, index)
 
+        is_farmstick = device is not None and "simtask farmstick" in device.name.lower()
+        if is_farmstick:
+            # The wheel directions differ by hardware mode, but its press is B25 in both.
+            if (pressed_edge(24) and self._farmstick_mode is None
+                    and 24 in mapping.buttons_for("target_confirm")
+                    and 24 in mapping.buttons_for("auto_exposure")):
+                self._show_notice("FARMSTICK MODE UNKNOWN · move the wheel once before pressing it")
+
         def pressed_action(action: str) -> bool:
-            return any(pressed_edge(index) for index in mapping.buttons_for(action))
+            indices = mapping.buttons_for(action)
+            if (is_farmstick and action in ("target_confirm", "auto_exposure")
+                    and 24 in mapping.buttons_for("target_confirm")
+                    and 24 in mapping.buttons_for("auto_exposure")):
+                required = "drive" if action == "target_confirm" else "work"
+                indices = tuple(i for i in indices if i != 24 or self._farmstick_mode == required)
+            return any(pressed_edge(index) for index in indices)
 
         def down_action(action: str) -> bool:
             return any(button_down(buttons, index) for index in mapping.buttons_for(action))
@@ -2186,8 +2269,16 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._iris_step("close")
         if pressed_action("iris_open"):
             self._iris_step("open")
+        if pressed_action("wb_previous"):
+            self._cycle_white_balance(-1)
+        if pressed_action("wb_next"):
+            self._cycle_white_balance(1)
+        if pressed_action("gain_up"):
+            self._gain_step("up")
+        if pressed_action("gain_down"):
+            self._gain_step("down")
         if pressed_action("auto_exposure"):
-            self._send_lens_action("exposure_auto")
+            self._one_touch()
         switch_buttons = set(mapping.buttons_for("switch_camera"))
         for slot in range(MAX_CAMERAS):
             if any(pressed_edge(index) for index in mapping.buttons_for(f"camera_{slot + 1}")
@@ -2218,7 +2309,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         name = device.name if device else "Joystick"
         axis_text = ", ".join(f"{index}:{value:+.2f}" for index, value in enumerate(axes))
         pressed = ", ".join(str(index + 1) for index, down in enumerate(buttons) if down) or "none"
-        self.joystick_label.setText(f"{name} | axes {axis_text or 'none'} | pressed buttons {pressed}")
+        mode_text = f" | {self._farmstick_mode.upper() if self._farmstick_mode else 'MODE ?'}" if is_farmstick else ""
+        self.joystick_label.setText(f"{name}{mode_text} | axes {axis_text or 'none'} | pressed buttons {pressed}")
         self._apply_inputs(axes, buttons, connected=True)
 
     def _route_companion_button_edges(self, buttons: list[bool]) -> None:
@@ -2749,6 +2841,76 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self.statusBar().showMessage(f"Iris {direction}; AF off, exposure manual.")
         except OSError as exc:
             self._report_error(f"VISCA send failed: {exc}")
+
+    def _gain_step(self, direction: str) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        try:
+            client = self.router.client()
+            if client is None:
+                return
+            if self._exposure_modes.get(camera.id) != "Manual":
+                client.exposure_manual()
+                self._set_exposure_mode(camera.id, "Manual")
+            getattr(client, f"gain_{direction}")()
+            self.statusBar().showMessage(f"{camera.name}: gain {direction}; iris and gain manual.")
+        except OSError as exc:
+            self._report_error(f"VISCA gain failed: {exc}")
+
+    def _cycle_white_balance(self, delta: int) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        try:
+            client = self.router.client()
+            if client is None:
+                return
+            current = self._white_balance_modes.get(camera.id)
+            if current not in WHITE_BALANCE_MODES:
+                current = client.inquiry_white_balance_mode()
+            names = tuple(WHITE_BALANCE_MODES)
+            next_index = (names.index(current) + delta) % len(names) if current in names else 0
+            mode = names[next_index]
+            client.white_balance_mode(mode)
+            self._set_white_balance_mode(camera.id, mode)
+            self.statusBar().showMessage(f"{camera.name}: white balance {mode}.")
+        except (OSError, ValueError) as exc:
+            self._report_error(f"VISCA white balance failed: {exc}")
+
+    def _one_touch(self) -> None:
+        camera = self._current_camera()
+        if camera is None:
+            return
+        try:
+            client = self.router.client()
+            if client is None:
+                return
+            actions = []
+            if self.profile.one_touch_auto_exposure:
+                client.exposure_auto()
+                self._set_exposure_mode(camera.id, "Full Auto")
+                actions.append("iris/gain auto")
+            if self.profile.one_touch_white_balance == "one_push":
+                client.white_balance_mode("One Push")
+                client.white_balance_one_push()
+                self._set_white_balance_mode(camera.id, "One Push")
+                actions.append("one push WB")
+            elif self.profile.one_touch_white_balance == "auto":
+                client.white_balance_mode("Auto")
+                self._set_white_balance_mode(camera.id, "Auto")
+                actions.append("WB auto")
+            if self.profile.one_touch_autofocus:
+                self.router.focus(None)
+                self._manual_focus = None
+                self._manual_focus_source = None
+                client.autofocus_on()
+                self._set_af_mode(camera.id, "Auto")
+                actions.append("AF on")
+            if actions:
+                self.statusBar().showMessage(f"{camera.name}: {', '.join(actions)}.")
+        except (OSError, ValueError) as exc:
+            self._report_error(f"VISCA one touch failed: {exc}")
 
     def _manual_focus_pressed(self, direction: str, source: str = "manual") -> None:
         if not self._ensure_manual_focus():
