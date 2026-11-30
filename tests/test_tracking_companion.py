@@ -10,6 +10,7 @@ import time
 import unittest
 from urllib.request import Request, urlopen
 
+import numpy as np
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5 import QtWidgets
@@ -120,6 +121,105 @@ class TrackingTests(unittest.TestCase):
         self.assertFalse(self.dispatcher.is_moving("a"))
         self.tracking.remove_source("a")
         self.assertIsNone(self.tracking.snapshot("a")["cameras"]["a"]["target_id"])
+
+    def test_joystick_pause_keeps_target_and_resumes_after_neutral(self):
+        self._ready()
+        self.dispatcher.select("a")
+        self._lock("a")
+        self.assertTrue(self.tracking.pause_for_manual("a"))
+        self.assertEqual(self.tracking.snapshot("a")["cameras"]["a"]["target_id"], 1)
+        self.assertEqual(self.tracking.snapshot("a")["cameras"]["a"]["status"], "manual control")
+        self.dispatcher.apply(Motion(2, 3, 6, 1), source="joystick")
+        self.tracking.accept_detections("a", [(0.50, 0.30, 0.60, 0.70, 0.9)])
+        self.assertEqual(self.dispatcher.owner("a"), "joystick")
+        self.dispatcher.apply(Motion(), source="joystick")
+        self.assertTrue(self.tracking.resume_after_manual("a"))
+        state = self.tracking.snapshot("a")["cameras"]["a"]
+        self.assertEqual(state["target_id"], 1)
+        self.assertFalse(state["manual_paused"])
+        self.assertEqual(state["status"], "tracking")
+        self.tracking.accept_detections("a", [(0.51, 0.30, 0.61, 0.70, 0.9)])
+        self.assertNotEqual(self.dispatcher.owner("a"), "joystick")
+
+    def test_face_can_reacquire_target_after_manual_pan(self):
+        self._ready()
+        self.dispatcher.select("a")
+        self._lock("a")
+        self.tracking.set_options(
+            use_face=True, anchor_mode="head", sensitivity=75,
+            show_skeleton=True, use_zoom=False,
+        )
+
+        class FaceMatcher:
+            load_error = None
+
+            def learn_from_pose_bbox(self, _frame, _bbox):
+                return np.ones(4, dtype=np.float32), None
+
+            def find_pose_for_identity(self, _frame, poses, _embedding):
+                return poses[0] if poses else None
+
+        self.tracking._face_recognizer = FaceMatcher()
+        frame = np.zeros((360, 640, 3), dtype=np.uint8)
+        self.tracking._process_face("a", frame)
+        deadline = time.monotonic() + 1
+        while (not self.tracking.snapshot("a")["cameras"]["a"]["face_learned"]
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        self.assertTrue(self.tracking.snapshot("a")["cameras"]["a"]["face_learned"])
+        self.tracking.pause_for_manual("a")
+        self.dispatcher.apply(Motion(2, 3, 6, 1), source="joystick")
+        points = tuple((0.8, 0.4, 0.9) for _ in range(17))
+        self.tracking.accept_detections("a", [(0.75, 0.30, 0.85, 0.70, 0.9, points)])
+        self.dispatcher.apply(Motion(), source="joystick")
+        self.tracking.resume_after_manual("a")
+        self.assertEqual(self.tracking.snapshot("a")["cameras"]["a"]["status"], "waiting for target")
+        self.tracking._states["a"].last_face_attempt = 0.0
+        self.tracking._process_face("a", frame)
+        deadline = time.monotonic() + 1
+        while (self.tracking.snapshot("a")["cameras"]["a"]["target_id"] != 2
+               and time.monotonic() < deadline):
+            time.sleep(0.01)
+        state = self.tracking.snapshot("a")["cameras"]["a"]
+        self.assertEqual(state["target_id"], 2)
+        self.assertEqual(state["status"], "tracking")
+        self.assertEqual(len(state["candidates"][0]["keypoints"]), 17)
+        self.assertEqual(self.tracking.snapshot()["options"]["anchor_mode"], "head")
+        self.assertFalse(self.tracking.snapshot()["options"]["use_zoom"])
+
+    def test_face_work_does_not_block_pose_tracking(self):
+        self._ready()
+        self._lock("a")
+        self.tracking.set_options(
+            use_face=True, anchor_mode="full_body", sensitivity=50,
+            show_skeleton=False, use_zoom=True,
+        )
+        started = threading.Event()
+        release = threading.Event()
+
+        class SlowFaceMatcher:
+            load_error = None
+
+            def learn_from_pose_bbox(self, _frame, _bbox):
+                started.set()
+                release.wait(1)
+                return np.ones(4, dtype=np.float32), None
+
+        self.tracking._face_recognizer = SlowFaceMatcher()
+        try:
+            self.tracking._process_face("a", np.zeros((32, 32, 3), dtype=np.uint8))
+            self.assertTrue(started.wait(0.5))
+            before = time.monotonic()
+            self.tracking.accept_detections("a", [(0.49, 0.30, 0.59, 0.70, 0.9)])
+            self.assertLess(time.monotonic() - before, 0.1)
+            self.assertEqual(self.tracking.snapshot("a")["cameras"]["a"]["status"], "tracking")
+            self.tracking.reset_face("a")
+        finally:
+            release.set()
+            face_thread = self.tracking._face_thread
+            if face_thread is not None:
+                face_thread.join(timeout=1)
+        self.assertFalse(self.tracking.snapshot("a")["cameras"]["a"]["face_learned"])
 
     def test_camera_endpoint_change_revokes_ai_token(self):
         self._ready()

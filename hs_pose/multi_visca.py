@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 from pathlib import Path
+import sys
 import tempfile
 import time
 from typing import Callable, Sequence
@@ -18,7 +19,52 @@ from hs_pose.companion_integration import CompanionConfig
 from hs_pose.visca_over_ip import ViscaOverIpClient
 
 
-PROFILE_PATH = BASE_DIR / "visca_cameras.json"
+def default_profile_path() -> Path:
+    """Keep a frozen app's settings and diagnostics in a writable location."""
+    if getattr(sys, "frozen", False):
+        app_data = os.environ.get("LOCALAPPDATA")
+        root = Path(app_data) if app_data else Path.home() / "AppData" / "Local"
+        return root / "HS-Pose" / "visca_cameras.json"
+    return BASE_DIR / "visca_cameras.json"
+
+
+PROFILE_PATH = default_profile_path()
+
+LEGACY_BUTTON_FIELDS = {
+    "wheel_previous": ("wheel_previous_drive_button", "wheel_previous_work_button"),
+    "wheel_next": ("wheel_next_drive_button", "wheel_next_work_button"),
+    "wheel_confirm": ("wheel_confirm_button",),
+    "previous_camera": ("previous_button",),
+    "next_camera": ("next_button",),
+    "camera_1": ("camera_1_button",), "camera_2": ("camera_2_button",),
+    "camera_3": ("camera_3_button",), "camera_4": ("camera_4_button",),
+    "stop_selected": ("stop_button",), "stop_1": ("stop_1_button",),
+    "stop_2": ("stop_2_button",), "stop_3": ("stop_3_button",),
+    "stop_4": ("stop_4_button",), "stop_all": ("stop_all_button",),
+    "target_previous": ("target_previous_button",),
+    "target_next": ("target_next_button",),
+    "target_confirm": ("target_confirm_button",),
+    "tracking_release": ("tracking_release_button",),
+    "switch_camera": ("trigger_switch_button",),
+    "switch_mode": ("switch_mode_button",),
+    "preview_glitch": ("preview_glitch_button",),
+    "home": ("home_button",), "zoom_wide": ("zoom_wide_button",),
+    "zoom_in": ("zoom_in_button",), "zoom_out": ("zoom_out_button",),
+    "autofocus": ("autofocus_toggle_button",),
+    "iris_close": ("iris_close_button", "iris_close_drive_button"),
+    "iris_open": ("iris_open_button", "iris_open_drive_button"),
+    "auto_exposure": ("auto_exposure_button",),
+    "focus_near": ("focus_near_button", "focus_near_drive_button"),
+    "focus_far": ("focus_far_button", "focus_far_drive_button"),
+    "pan_left": (), "pan_right": (), "tilt_up": (), "tilt_down": (),
+    "speed_faster": (), "speed_slower": (),
+}
+
+DEFAULT_KEYBOARD_SHORTCUTS = {
+    "camera_1": "Ctrl+1", "camera_2": "Ctrl+2",
+    "camera_3": "Ctrl+3", "camera_4": "Ctrl+4",
+    "stop_selected": "Ctrl+Space", "preview_glitch": "Ctrl+Shift+G",
+}
 
 
 @dataclass(frozen=True)
@@ -87,6 +133,7 @@ class JoystickMapping:
     tracking_release_button: int = -1
     trigger_switch_button: int = -1
     switch_mode_button: int = -1
+    preview_glitch_button: int = -1
     autofocus_toggle_button: int = -1
     iris_close_button: int = -1
     iris_open_button: int = -1
@@ -106,6 +153,19 @@ class JoystickMapping:
     invert_zoom: bool = False
     invert_speed: bool = False
     deadzone: float = 0.15
+    button_bindings: dict[str, tuple[int, ...]] = field(default_factory=dict)
+    keyboard_shortcuts: dict[str, str] = field(default_factory=dict)
+
+    def buttons_for(self, action: str) -> tuple[int, ...]:
+        if action in self.button_bindings:
+            return tuple(self.button_bindings[action])
+        return tuple(
+            index for field_name in LEGACY_BUTTON_FIELDS.get(action, ())
+            if (index := getattr(self, field_name)) >= 0
+        )[:5]
+
+    def shortcut_for(self, action: str) -> str:
+        return self.keyboard_shortcuts.get(action, DEFAULT_KEYBOARD_SHORTCUTS.get(action, ""))
 
     @classmethod
     def from_dict(cls, data: dict) -> JoystickMapping:
@@ -121,6 +181,27 @@ class JoystickMapping:
             deadzone = max(0.0, min(0.8, float(data.get("deadzone", defaults.deadzone))))
         except (TypeError, ValueError):
             deadzone = defaults.deadzone
+        button_bindings = {}
+        raw_bindings = data.get("button_bindings", {})
+        if isinstance(raw_bindings, dict):
+            for action, indices in raw_bindings.items():
+                if action not in LEGACY_BUTTON_FIELDS or not isinstance(indices, (list, tuple)):
+                    continue
+                valid = []
+                for value in indices:
+                    try:
+                        index_value = int(value)
+                    except (TypeError, ValueError):
+                        continue
+                    if 0 <= index_value <= 127 and index_value not in valid:
+                        valid.append(index_value)
+                button_bindings[action] = tuple(valid[:5])
+        raw_shortcuts = data.get("keyboard_shortcuts", {})
+        keyboard_shortcuts = {
+            action: value.strip()[:64]
+            for action, value in raw_shortcuts.items()
+            if action in LEGACY_BUTTON_FIELDS and isinstance(value, str)
+        } if isinstance(raw_shortcuts, dict) else {}
         return cls(
             pan_axis=index("pan_axis", -1, 31),
             tilt_axis=index("tilt_axis", -1, 31),
@@ -149,6 +230,7 @@ class JoystickMapping:
             tracking_release_button=index("tracking_release_button", -1, 127),
             trigger_switch_button=index("trigger_switch_button", -1, 127),
             switch_mode_button=index("switch_mode_button", -1, 127),
+            preview_glitch_button=index("preview_glitch_button", -1, 127),
             autofocus_toggle_button=index("autofocus_toggle_button", -1, 127),
             iris_close_button=index("iris_close_button", -1, 127),
             iris_open_button=index("iris_open_button", -1, 127),
@@ -168,6 +250,8 @@ class JoystickMapping:
             invert_zoom=bool(data.get("invert_zoom", defaults.invert_zoom)),
             invert_speed=bool(data.get("invert_speed", defaults.invert_speed)),
             deadzone=deadzone,
+            button_bindings=button_bindings,
+            keyboard_shortcuts=keyboard_shortcuts,
         )
 
 
@@ -206,6 +290,34 @@ def farmstick_mapping(base: JoystickMapping | None = None) -> JoystickMapping:
 
 
 @dataclass
+class TrackingSettings:
+    use_face: bool = False
+    anchor_mode: str = "full_body"
+    sensitivity: int = 50
+    show_skeleton: bool = False
+    use_zoom: bool = True
+
+    @classmethod
+    def from_dict(cls, data: object) -> TrackingSettings:
+        if not isinstance(data, dict):
+            return cls()
+        mode = data.get("anchor_mode")
+        if mode not in ("head", "half_body", "full_body"):
+            mode = "full_body"
+        try:
+            sensitivity = max(1, min(100, int(data.get("sensitivity", 50))))
+        except (TypeError, ValueError):
+            sensitivity = 50
+        return cls(
+            use_face=bool(data.get("use_face", False)),
+            anchor_mode=mode,
+            sensitivity=sensitivity,
+            show_skeleton=bool(data.get("show_skeleton", False)),
+            use_zoom=bool(data.get("use_zoom", True)),
+        )
+
+
+@dataclass
 class ControllerProfile:
     cameras: list[Camera] = field(default_factory=list)
     selected_camera_id: str | None = None
@@ -223,10 +335,18 @@ class ControllerProfile:
     api_token: str = ""
     companion: CompanionConfig = field(default_factory=CompanionConfig)
     switch_mode: str = "cut"
+    tracking: TrackingSettings = field(default_factory=TrackingSettings)
 
 
 def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
-    if not path.exists():
+    source_path = path
+    if not path.exists() and path == PROFILE_PATH and getattr(sys, "frozen", False):
+        # A transfer package may contain a starter profile beside the exe.
+        # Saving still targets PROFILE_PATH under LocalAppData.
+        starter = Path(sys.executable).resolve().parent / "visca_cameras.json"
+        if starter.is_file():
+            source_path = starter
+    if not source_path.exists():
         # Importing the old configuration does not import or load any AI model.
         from hs_pose.config import load_config
 
@@ -257,7 +377,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         )
 
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(source_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return ControllerProfile()
     if not isinstance(data, dict):
@@ -342,6 +462,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         api_token=str(data.get("api_token") or ""),
         companion=CompanionConfig.from_dict(data.get("companion", {})),
         switch_mode=data.get("switch_mode") if data.get("switch_mode") in ("cut", "transition") else "cut",
+        tracking=TrackingSettings.from_dict(data.get("tracking", {})),
     )
 
 
@@ -363,6 +484,7 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "api_token": profile.api_token,
         "companion": asdict(profile.companion),
         "switch_mode": profile.switch_mode,
+        "tracking": asdict(profile.tracking),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_name = None
@@ -411,6 +533,15 @@ def motion_from_joystick(
 ) -> Motion:
     x = _axis(axes, mapping.pan_axis, mapping.invert_pan)
     y = _axis(axes, mapping.tilt_axis, mapping.invert_tilt)
+    def held(action: str) -> bool:
+        return any(button_down(buttons, index) for index in mapping.buttons_for(action))
+
+    left, right = held("pan_left"), held("pan_right")
+    up, down = held("tilt_up"), held("tilt_down")
+    if left != right:
+        x = -1.0 if left else 1.0
+    if up != down:
+        y = -1.0 if up else 1.0
     effective_pan_limit = pan_limit
     effective_zoom_limit = zoom_limit
     if 0 <= mapping.speed_axis < len(axes):
@@ -423,13 +554,17 @@ def motion_from_joystick(
             fraction = (-speed_control - mapping.deadzone) / (1.0 - mapping.deadzone)
             effective_pan_limit = round(pan_limit - fraction * (pan_limit - 1))
             effective_zoom_limit = round(zoom_limit * (1.0 - fraction))
+    faster, slower = held("speed_faster"), held("speed_slower")
+    if faster != slower:
+        effective_pan_limit = 24 if faster else 1
+        effective_zoom_limit = 7 if faster else min(1, zoom_limit)
     pan_dir = 2 if x > mapping.deadzone else (1 if x < -mapping.deadzone else 3)
     tilt_dir = 2 if y > mapping.deadzone else (1 if y < -mapping.deadzone else 3)
     pan_speed = _speed(x, mapping.deadzone, effective_pan_limit) if pan_dir != 3 else 1
     tilt_speed = _speed(y, mapping.deadzone, min(20, effective_pan_limit)) if tilt_dir != 3 else 1
 
-    zoom_in = button_down(buttons, mapping.zoom_in_button)
-    zoom_out = button_down(buttons, mapping.zoom_out_button)
+    zoom_in = held("zoom_in")
+    zoom_out = held("zoom_out")
     zoom_axis = _axis(axes, mapping.zoom_axis, mapping.invert_zoom)
     if zoom_in != zoom_out:
         zoom_dir = "in" if zoom_in else "out"

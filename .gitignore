@@ -19,4 +19,5 @@ dist/
 config.local.json
 visca_cameras.json
 *.log
+preview_diagnostics/
 yolov8n-pose.pt

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import fields, replace
+from collections import deque
+from dataclasses import asdict, fields, replace
+from datetime import datetime, timezone
 from pathlib import Path
 import time
 from typing import Callable
@@ -15,16 +17,18 @@ from hs_pose.constants import DEFAULT_VISCA_PORT
 from hs_pose.focus_status_worker import FocusStatusWorker
 from hs_pose.multi_visca import (
     Camera, ControllerProfile, JoystickMapping, Motion, PROFILE_PATH, ViscaRouter,
+    LEGACY_BUTTON_FIELDS,
     button_down, farmstick_mapping, load_profile, motion_from_joystick, save_profile,
 )
 from hs_pose.command_dispatcher import CameraCommandDispatcher
 from hs_pose.companion_integration import CompanionMonitor
 from hs_pose.http_api import HttpApiServer
-from hs_pose.multi_camera_tracking import PoseModel, TrackingCoordinator
+from hs_pose.multi_camera_tracking import POSE_SKELETON, PoseModel, TrackingCoordinator
 from hs_pose.preview_worker import PreviewWorker
+from hs_pose.preview_diagnostics import PreviewDiagnostics
 from hs_pose.ui.api_settings_dialog import ApiSettingsDialog
 from hs_pose.ui.companion_settings_dialog import CompanionSettingsDialog
-from hs_pose.ui.controller_map_dialog import ControllerMapDialog
+from hs_pose.ui.control_settings_dialog import ControlSettingsDialog, HOLD_ACTIONS
 
 
 MAX_CAMERAS = 4
@@ -47,6 +51,7 @@ class PreviewWidget(QtWidgets.QWidget):
         self._selected_target_id: int | None = None
         self._tracked_target_id: int | None = None
         self._tracking_status = ""
+        self._show_skeleton = False
         self._tally_flags: list[str] = []
 
     def set_tracking(self, state: dict | None) -> None:
@@ -55,6 +60,7 @@ class PreviewWidget(QtWidgets.QWidget):
         self._selected_target_id = state.get("selected_candidate_id")
         self._tracked_target_id = state.get("target_id")
         self._tracking_status = state.get("status", "")
+        self._show_skeleton = bool(state.get("show_skeleton", False))
         self.update()
 
     def set_tally(self, flags: list[str]) -> None:
@@ -131,6 +137,22 @@ class PreviewWidget(QtWidgets.QWidget):
             color = "#47dd75" if target_id == self._tracked_target_id else (
                 "#ffd05a" if target_id == self._selected_target_id else "#7dd7f7"
             )
+            if self._show_skeleton:
+                points = candidate.get("keypoints", ())
+                visible = {
+                    index: QtCore.QPointF(rect.x() + point[0] * rect.width(),
+                                          rect.y() + point[1] * rect.height())
+                    for index, point in enumerate(points)
+                    if len(point) >= 3 and point[2] >= 0.5
+                }
+                painter.setPen(QtGui.QPen(QtGui.QColor(color), 2))
+                for start, end in POSE_SKELETON:
+                    if start in visible and end in visible:
+                        painter.drawLine(visible[start], visible[end])
+                painter.setPen(QtCore.Qt.NoPen)
+                painter.setBrush(QtGui.QColor(color))
+                for point in visible.values():
+                    painter.drawEllipse(point, 3, 3)
             painter.setPen(QtGui.QPen(QtGui.QColor(color), 3 if target_id in (
                 self._tracked_target_id, self._selected_target_id
             ) else 2))
@@ -142,16 +164,22 @@ class PreviewWidget(QtWidgets.QWidget):
                              QtCore.Qt.AlignVCenter, f"Person {target_id}")
 
     def _paint_tally(self, painter: QtGui.QPainter) -> None:
-        if not self._tally_flags and self._tracking_status not in ("tracking", "target lost"):
+        if not self._tally_flags and self._tracking_status not in (
+            "tracking", "target lost", "manual control", "waiting for target",
+        ):
             return
         labels = self._tally_flags[:]
         if self._tracking_status == "tracking":
             labels.append("TRACKING")
         elif self._tracking_status == "target lost":
             labels.append("TARGET LOST")
+        elif self._tracking_status == "manual control":
+            labels.append("AI PAUSED")
+        elif self._tracking_status == "waiting for target":
+            labels.append("TARGET WAIT")
         x = self.width() - 10
         for label in reversed(labels):
-            width = 92 if len(label) > 4 else 52
+            width = 104 if len(label) > 4 else 52
             x -= width
             color = "#9f2727" if label == "PGM" else (
                 "#286645" if label in ("PVW", "TRACKING") else "#6b5220"
@@ -409,6 +437,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.tracking = TrackingCoordinator(self.router, model_factory=tracking_model_factory)
         self.tracking.configure_cameras([camera.id for camera in self.profile.cameras])
         self.tracking.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
+        self.tracking.set_options(
+            use_face=self.profile.tracking.use_face,
+            anchor_mode=self.profile.tracking.anchor_mode,
+            sensitivity=self.profile.tracking.sensitivity,
+            show_skeleton=self.profile.tracking.show_skeleton,
+            use_zoom=self.profile.tracking.use_zoom,
+        )
         self.companion_monitor = CompanionMonitor(self.profile.companion)
         self._remote_selection_sync = False
         self._last_control_epoch = self.router.control_epoch
@@ -425,13 +460,23 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._last_preview_timestamps: dict[str, float] = {}
         self._preview_fps_started: dict[str, float] = {}
         self._preview_frames_drawn: dict[str, int] = {}
+        self._preview_displayed_total: dict[str, int] = {}
+        self._preview_recent_frames: dict[str, deque] = {}
+        self._preview_last_ui_fps: dict[str, float] = {}
+        self._preview_diag_last_at: dict[str, float] = {}
+        self._preview_diag_last_counts: dict[str, tuple[int, int]] = {}
+        try:
+            self.preview_diagnostics = PreviewDiagnostics(profile_path)
+            self.preview_diagnostics.record("app_started", camera_count=len(self.profile.cameras))
+        except OSError:
+            self.preview_diagnostics = None
         self._pending_camera_id: str | None = None
         self._focus_workers: dict[str, FocusStatusWorker] = {}
         self._focus_tokens: dict[str, int] = {}
         self._focus_token = 0
         self._af_modes: dict[str, str | None] = {}
         self._exposure_modes: dict[str, str | None] = {}
-        self._mapping_dialog: ControllerMapDialog | None = None
+        self._mapping_dialog: ControlSettingsDialog | None = None
         self._devices: list[JoystickDevice] = []
         self._device_index: int | None = None
         self._last_axes: list[float] = []
@@ -442,6 +487,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._takeover_buttons: list[bool] | None = None
         self._manual: set[str] = set()
         self._manual_focus: str | None = None
+        self._manual_focus_source: str | None = None
+        self._joystick_neutral_since: dict[str, float] = {}
+        self._pressed_keyboard: dict[int, str] = {}
+        self._keyboard_hold_sequences: dict[str, str] = {}
+        self._keyboard_speed_holds: set[str] = set()
         self._preview_layout_signature: tuple | None = None
 
         self._build_ui()
@@ -487,14 +537,19 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         ):
             action.setCheckable(True)
             action.setChecked(checked)
+        view_menu.addSeparator()
+        self.mark_preview_glitch_action = view_menu.addAction(
+            "Mark preview glitch (Ctrl+Shift+G)"
+        )
+        self.open_preview_log_action = view_menu.addAction("Open preview log")
         view_button = QtWidgets.QToolButton()
         view_button.setText("View")
         view_button.setMenu(view_menu)
         view_button.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         toolbar.addWidget(view_button)
         toolbar.addSeparator()
-        self.map_controller_action = toolbar.addAction("Map controller")
-        self.map_controller_action.setToolTip("Open the controller mapping window")
+        self.map_controller_action = toolbar.addAction("Settings")
+        self.map_controller_action.setToolTip("Open controller, keyboard, tracking and display settings")
         self.authority_action = toolbar.addAction("Keypad")
         self.authority_action.setToolTip("Stop software motion and give the external PTZ keypad control")
         self.authority_action.setCheckable(True)
@@ -660,14 +715,49 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         right.addWidget(manual_group)
 
         tracking_group = QtWidgets.QGroupBox("AI person tracking")
-        tracking_layout = QtWidgets.QHBoxLayout(tracking_group)
+        tracking_layout = QtWidgets.QVBoxLayout(tracking_group)
+        tracking_buttons = QtWidgets.QHBoxLayout()
         self.previous_target_button = QtWidgets.QPushButton("Previous person")
         self.next_target_button = QtWidgets.QPushButton("Next person")
         self.confirm_target_button = QtWidgets.QPushButton("Track selected")
         self.release_target_button = QtWidgets.QPushButton("Release tracking")
         for button in (self.previous_target_button, self.next_target_button,
                        self.confirm_target_button, self.release_target_button):
-            tracking_layout.addWidget(button)
+            tracking_buttons.addWidget(button)
+        tracking_layout.addLayout(tracking_buttons)
+
+        tracking_options = QtWidgets.QHBoxLayout()
+        self.track_use_face = QtWidgets.QCheckBox("Use face")
+        self.track_use_face.setChecked(self.profile.tracking.use_face)
+        self.track_reset_face = QtWidgets.QPushButton("Reset face")
+        self.track_use_zoom = QtWidgets.QCheckBox("Use zoom")
+        self.track_use_zoom.setChecked(self.profile.tracking.use_zoom)
+        self.track_anchor_mode = QtWidgets.QComboBox()
+        for label, mode in (("Head", "head"), ("Half body", "half_body"),
+                            ("Full body", "full_body")):
+            self.track_anchor_mode.addItem(label, mode)
+        self.track_anchor_mode.setCurrentIndex(
+            max(0, self.track_anchor_mode.findData(self.profile.tracking.anchor_mode))
+        )
+        self.track_show_skeleton = QtWidgets.QCheckBox("Show skeleton")
+        self.track_show_skeleton.setChecked(self.profile.tracking.show_skeleton)
+        for widget in (self.track_use_face, self.track_reset_face, self.track_use_zoom):
+            tracking_options.addWidget(widget)
+        tracking_options.addWidget(QtWidgets.QLabel("Anchor"))
+        tracking_options.addWidget(self.track_anchor_mode)
+        tracking_options.addWidget(self.track_show_skeleton)
+        tracking_options.addStretch(1)
+        tracking_layout.addLayout(tracking_options)
+
+        sensitivity_row = QtWidgets.QHBoxLayout()
+        self.track_sensitivity = QtWidgets.QSlider(QtCore.Qt.Horizontal)
+        self.track_sensitivity.setRange(1, 100)
+        self.track_sensitivity.setValue(self.profile.tracking.sensitivity)
+        self.track_sensitivity_value = QtWidgets.QLabel(str(self.profile.tracking.sensitivity))
+        sensitivity_row.addWidget(QtWidgets.QLabel("Sensitivity"))
+        sensitivity_row.addWidget(self.track_sensitivity, 1)
+        sensitivity_row.addWidget(self.track_sensitivity_value)
+        tracking_layout.addLayout(sensitivity_row)
         right.addWidget(tracking_group)
 
         joystick_group = QtWidgets.QGroupBox("Joystick")
@@ -697,8 +787,10 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.mapping_summary.setText(
             f"Axes: pan {mapping.pan_axis}, tilt {mapping.tilt_axis}, "
             f"zoom {mapping.zoom_axis}, speed {mapping.speed_axis}. "
-            "Use Map controller to learn buttons and invert analog directions."
+            "Use Settings to learn up to five buttons per action and assign shortcuts."
         )
+        if hasattr(self, "_shortcuts"):
+            self._refresh_keyboard_shortcuts()
 
     def _connect_signals(self) -> None:
         self.camera_list.currentRowChanged.connect(self._select_camera)
@@ -719,6 +811,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.api_settings_action.triggered.connect(self._configure_api)
         self.ai_action.toggled.connect(self._toggle_ai)
         self.companion_action.triggered.connect(self._configure_companion)
+        self.mark_preview_glitch_action.triggered.connect(self._mark_preview_glitch)
+        self.open_preview_log_action.triggered.connect(self._open_preview_log)
         self.preview_selected_button.clicked.connect(self._preview_current)
         self.switch_mode_button.toggled.connect(self._set_switch_mode)
         self.switch_current_button.clicked.connect(self._switch_current)
@@ -726,6 +820,12 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.next_target_button.clicked.connect(lambda: self._cycle_target(1))
         self.confirm_target_button.clicked.connect(self._confirm_target)
         self.release_target_button.clicked.connect(self._release_target)
+        self.track_use_face.toggled.connect(self._tracking_options_changed)
+        self.track_use_zoom.toggled.connect(self._tracking_options_changed)
+        self.track_anchor_mode.currentIndexChanged.connect(self._tracking_options_changed)
+        self.track_show_skeleton.toggled.connect(self._tracking_options_changed)
+        self.track_sensitivity.valueChanged.connect(self._tracking_options_changed)
+        self.track_reset_face.clicked.connect(self._reset_selected_face)
         for action in (self.sidebar_action, self.controls_action, self.empty_cameras_action):
             action.toggled.connect(self._view_changed)
 
@@ -752,13 +852,78 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             widget.valueChanged.connect(self._save_settings)
 
         self._shortcuts = []
-        for index in range(MAX_CAMERAS):
-            shortcut = QtWidgets.QShortcut(QtGui.QKeySequence(f"Ctrl+{index + 1}"), self)
-            shortcut.activated.connect(lambda index=index: self._select_row(index))
+        self._refresh_keyboard_shortcuts()
+        QtWidgets.QApplication.instance().installEventFilter(self)
+
+    def _refresh_keyboard_shortcuts(self) -> None:
+        for shortcut in getattr(self, "_shortcuts", []):
+            shortcut.setEnabled(False)
+            shortcut.deleteLater()
+        self._shortcuts = []
+        self._keyboard_hold_sequences = {}
+        for action in LEGACY_BUTTON_FIELDS:
+            sequence = self.profile.mapping.shortcut_for(action)
+            if not sequence:
+                continue
+            parsed = QtGui.QKeySequence(sequence)
+            if parsed.isEmpty() or parsed.count() != 1:
+                continue
+            portable = parsed.toString(QtGui.QKeySequence.PortableText)
+            if action in HOLD_ACTIONS:
+                self._keyboard_hold_sequences[portable.lower()] = action
+                continue
+            shortcut = QtWidgets.QShortcut(parsed, self)
+            shortcut.setContext(QtCore.Qt.WidgetWithChildrenShortcut)
+            shortcut.setAutoRepeat(False)
+            shortcut.activated.connect(
+                lambda action=action: self._dispatch_keyboard_action(action)
+            )
             self._shortcuts.append(shortcut)
-        stop_shortcut = QtWidgets.QShortcut(QtGui.QKeySequence("Ctrl+Space"), self)
-        stop_shortcut.activated.connect(self._stop_now)
-        self._shortcuts.append(stop_shortcut)
+
+    def _dispatch_keyboard_action(self, action: str) -> None:
+        if action == "stop_all":
+            self._stop_all_now()
+        elif action == "stop_selected":
+            self._stop_now()
+        elif action in ("stop_1", "stop_2", "stop_3", "stop_4"):
+            index = int(action[-1]) - 1
+            if index < len(self.profile.cameras):
+                self._stop_camera_by_id(self.profile.cameras[index].id)
+        elif action in ("camera_1", "camera_2", "camera_3", "camera_4"):
+            self._select_row(int(action[-1]) - 1)
+        elif action in ("previous_camera", "next_camera") and self.camera_list.count():
+            delta = -1 if action == "previous_camera" else 1
+            self.camera_list.setCurrentRow((self.camera_list.currentRow() + delta) % self.camera_list.count())
+        elif action in ("wheel_previous", "wheel_next"):
+            self._queue_camera_selection(-1 if action == "wheel_previous" else 1)
+        elif action == "wheel_confirm" and self._pending_camera_id:
+            self._select_camera_by_id(self._pending_camera_id)
+        elif action == "home":
+            self._send_action("home")
+        elif action == "zoom_wide":
+            self._send_action("zoom_wide")
+        elif action == "autofocus":
+            self._toggle_autofocus()
+        elif action == "iris_close":
+            self._iris_step("close")
+        elif action == "iris_open":
+            self._iris_step("open")
+        elif action == "auto_exposure":
+            self._send_lens_action("exposure_auto")
+        elif action == "target_previous":
+            self._cycle_target(-1)
+        elif action == "target_next":
+            self._cycle_target(1)
+        elif action == "target_confirm":
+            self._confirm_target()
+        elif action == "tracking_release":
+            self._release_target()
+        elif action == "switch_camera":
+            self._switch_current()
+        elif action == "switch_mode":
+            self.switch_mode_button.setChecked(not self.switch_mode_button.isChecked())
+        elif action == "preview_glitch":
+            self._mark_preview_glitch()
 
     def _save_settings(self, *_args) -> None:
         self.profile.pan_speed = self.pan_speed.value()
@@ -766,6 +931,27 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.router.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
         self.tracking.set_speed_limits(self.profile.pan_speed, self.profile.zoom_speed)
         self._save_profile()
+
+    def _tracking_options_changed(self, *_args) -> None:
+        settings = self.profile.tracking
+        settings.use_face = self.track_use_face.isChecked()
+        settings.use_zoom = self.track_use_zoom.isChecked()
+        settings.anchor_mode = str(self.track_anchor_mode.currentData())
+        settings.show_skeleton = self.track_show_skeleton.isChecked()
+        settings.sensitivity = self.track_sensitivity.value()
+        self.track_sensitivity_value.setText(str(settings.sensitivity))
+        self.tracking.set_options(
+            use_face=settings.use_face, anchor_mode=settings.anchor_mode,
+            sensitivity=settings.sensitivity, show_skeleton=settings.show_skeleton,
+            use_zoom=settings.use_zoom,
+        )
+        self._save_profile()
+
+    def _reset_selected_face(self) -> None:
+        camera_id = self.router.selected_id
+        if camera_id is not None:
+            self.tracking.reset_face(camera_id)
+            self.statusBar().showMessage("Face identity reset for the selected camera.")
 
     def _configure_api(self) -> None:
         dialog = ApiSettingsDialog(self.profile, self)
@@ -841,6 +1027,62 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         mode = "transition" if self.profile.switch_mode == "transition" else "direct cut"
         self.statusBar().showMessage(f"{camera.name} {mode} queued on Companion ({location}).")
 
+    def _open_preview_log(self) -> None:
+        if self.preview_diagnostics is None:
+            self.statusBar().showMessage("Preview diagnostics could not open a log file.")
+            return
+        path = self.preview_diagnostics.path
+        if not QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path))):
+            QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path.parent)))
+        self.statusBar().showMessage(f"Preview log: {path}")
+
+    def _mark_preview_glitch(self) -> None:
+        diagnostics = self.preview_diagnostics
+        if diagnostics is None:
+            self.statusBar().showMessage("Preview diagnostics could not open a log file.")
+            return
+        mark = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        now = time.monotonic()
+        diagnostics.record(
+            "glitch_mark", mark=mark, selected_camera_id=self.profile.selected_camera_id,
+            ai_status=self.tracking.snapshot()["model_status"],
+        )
+        image_count = 0
+        try:
+            for camera in self.profile.cameras:
+                tile = self._preview_tiles_by_camera.get(camera.id)
+                if tile is None:
+                    continue
+                token = self._preview_tokens_by_camera.get(camera.id)
+                worker = self._preview_workers.get(token)
+                saved = []
+                for index, (timestamp, image) in enumerate(self._preview_recent_frames.get(camera.id, ())):
+                    path = diagnostics.save_image(mark, camera.id, f"frame_{index}", image)
+                    if path is not None:
+                        saved.append({"file": path.name, "age_ms": round((now - timestamp) * 1000)})
+                        image_count += 1
+                path = diagnostics.save_image(mark, camera.id, "widget", tile.preview_widget.grab())
+                if path is not None:
+                    saved.append({"file": path.name, "age_ms": 0})
+                    image_count += 1
+                diagnostics.record(
+                    "glitch_camera", mark=mark, camera_id=camera.id, camera=camera.name,
+                    selected=camera.id == self.profile.selected_camera_id,
+                    moving=self.router.is_moving(camera.id),
+                    displayed_fps=round(self._preview_last_ui_fps.get(camera.id, 0), 1),
+                    last_frame_age_ms=round((now - self._last_preview_timestamps[camera.id]) * 1000)
+                    if camera.id in self._last_preview_timestamps else None,
+                    worker=worker.diagnostics_snapshot() if hasattr(worker, "diagnostics_snapshot") else None,
+                    images=saved,
+                )
+        except OSError as exc:
+            diagnostics.record("glitch_save_failed", mark=mark, error_type=type(exc).__name__)
+            self.statusBar().showMessage(f"Could not save preview images: {exc}")
+            return
+        self.statusBar().showMessage(
+            f"Saved preview glitch marker and {image_count} images. Log: {diagnostics.path}"
+        )
+
     def _toggle_ai(self, enabled: bool) -> None:
         try:
             if enabled:
@@ -855,8 +1097,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                     worker.set_analysis_enabled(False)
             self.statusBar().showMessage(str(exc))
             return
-        for worker in self._preview_workers.values():
-            worker.set_analysis_enabled(enabled)
+        self._sync_analysis_sources()
         if enabled:
             self._arm_takeover()
         self._update_integrations()
@@ -955,7 +1196,59 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
         if watched is getattr(self, "preview_group", None) and event.type() == QtCore.QEvent.Resize:
             QtCore.QTimer.singleShot(0, self._layout_preview_tiles)
+        if watched is self and event.type() == QtCore.QEvent.WindowDeactivate:
+            self._release_keyboard_holds()
+        if (event.type() in (QtCore.QEvent.KeyPress, QtCore.QEvent.KeyRelease)
+                and QtWidgets.QApplication.activeWindow() is self):
+            key = int(event.key())
+            if event.type() == QtCore.QEvent.KeyRelease:
+                action = self._pressed_keyboard.get(key)
+                if action is not None:
+                    if not event.isAutoRepeat():
+                        self._pressed_keyboard.pop(key, None)
+                        self._keyboard_hold(action, False)
+                    return True
+            else:
+                sequence = QtGui.QKeySequence(
+                    int(event.modifiers()) | key
+                ).toString(QtGui.QKeySequence.PortableText).lower()
+                action = self._keyboard_hold_sequences.get(sequence)
+                if action is not None:
+                    if key not in self._pressed_keyboard and not event.isAutoRepeat():
+                        self._pressed_keyboard[key] = action
+                        self._keyboard_hold(action, True)
+                    return True
         return super().eventFilter(watched, event)
+
+    def _keyboard_hold(self, action: str, pressed: bool) -> None:
+        directions = {
+            "pan_left": "left", "pan_right": "right",
+            "tilt_up": "up", "tilt_down": "down",
+            "zoom_in": "zoom_in", "zoom_out": "zoom_out",
+        }
+        if action in directions:
+            if pressed:
+                self._manual_pressed(directions[action])
+            else:
+                self._manual_released(directions[action])
+        elif action in ("focus_near", "focus_far"):
+            direction = "near" if action == "focus_near" else "far"
+            if pressed:
+                self._manual_focus_pressed(direction, source="keyboard")
+            else:
+                self._manual_focus_released(direction)
+        elif action in ("speed_faster", "speed_slower"):
+            if pressed:
+                self._keyboard_speed_holds.add(action)
+            else:
+                self._keyboard_speed_holds.discard(action)
+            self._apply_inputs(self._last_axes, self._last_buttons, self._connected)
+
+    def _release_keyboard_holds(self) -> None:
+        actions = list(self._pressed_keyboard.values())
+        self._pressed_keyboard.clear()
+        for action in actions:
+            self._keyboard_hold(action, False)
 
     def _layout_preview_tiles(self) -> None:
         visible_tiles = [
@@ -1002,8 +1295,20 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._mapping_dialog.raise_()
             self._mapping_dialog.activateWindow()
             return
+        self._release_keyboard_holds()
         self._stop_now()
-        dialog = ControllerMapDialog(self.profile.mapping, self)
+        dialog = ControlSettingsDialog(
+            self.profile.mapping, self.profile.tracking,
+            {
+                "show_sidebar": self.profile.show_sidebar,
+                "show_controls": self.profile.show_controls,
+                "show_empty_cameras": self.profile.show_empty_cameras,
+            }, self,
+        )
+        dialog.camera_requested.connect(self._edit_camera)
+        dialog.companion_requested.connect(self._configure_companion)
+        dialog.api_requested.connect(self._configure_api)
+        dialog.reset_face_requested.connect(self._reset_selected_face)
         device = next((item for item in self._devices if item.index == self._device_index), None)
         dialog.set_device(device.name if device else None)
         reading = self.joystick.poll(self._device_index) if self._device_index is not None else None
@@ -1021,9 +1326,37 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             device = next((item for item in self._devices if item.index == self._device_index), None)
             if device is not None and "simtask farmstick" in device.name.lower():
                 self.profile.farmstick_controls_configured = True
+            if dialog.tracking_result is not None:
+                self.profile.tracking = dialog.tracking_result
+                for widget, value in (
+                    (self.track_use_face, self.profile.tracking.use_face),
+                    (self.track_use_zoom, self.profile.tracking.use_zoom),
+                    (self.track_show_skeleton, self.profile.tracking.show_skeleton),
+                ):
+                    with QtCore.QSignalBlocker(widget):
+                        widget.setChecked(value)
+                with QtCore.QSignalBlocker(self.track_anchor_mode):
+                    self.track_anchor_mode.setCurrentIndex(
+                        max(0, self.track_anchor_mode.findData(self.profile.tracking.anchor_mode))
+                    )
+                with QtCore.QSignalBlocker(self.track_sensitivity):
+                    self.track_sensitivity.setValue(self.profile.tracking.sensitivity)
+                self.track_sensitivity_value.setText(str(self.profile.tracking.sensitivity))
+                self.tracking.set_options(**asdict(self.profile.tracking))
+            if dialog.view_result is not None:
+                for key, value in dialog.view_result.items():
+                    setattr(self.profile, key, value)
+                for action, value in (
+                    (self.sidebar_action, self.profile.show_sidebar),
+                    (self.controls_action, self.profile.show_controls),
+                    (self.empty_cameras_action, self.profile.show_empty_cameras),
+                ):
+                    with QtCore.QSignalBlocker(action):
+                        action.setChecked(value)
+                self._apply_view_preferences()
             self._load_mapping()
             self._save_profile()
-            self.statusBar().showMessage("Controller mapping saved. Move the joystick to take control.")
+            self.statusBar().showMessage("Settings saved. Move the joystick to take control.")
         self._mapping_dialog = None
         self._last_buttons = []
         self._arm_takeover()
@@ -1058,11 +1391,14 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self.router.select(camera_id)
         self.tracking.set_selected(camera_id)
         self.profile.selected_camera_id = camera_id
+        self._sync_analysis_sources()
         if camera_id is not None and camera_id != previous_id and not self._remote_selection_sync:
             self.companion_monitor.route_selection(camera_id)
         self._pending_camera_id = None
+        self._joystick_neutral_since.clear()
         self._manual.clear()
         self._manual_focus = None
+        self._manual_focus_source = None
         self.selected_label.setText(
             f"Controlling: {camera.name} ({camera.host})" if camera else "No camera selected"
         )
@@ -1209,6 +1545,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._preview_urls_by_camera[camera_id] = camera.rtsp_url
         self._preview_fps_started[camera_id] = time.monotonic()
         self._preview_frames_drawn[camera_id] = 0
+        self._preview_displayed_total[camera_id] = 0
+        self._preview_recent_frames[camera_id] = deque(maxlen=6)
+        self._preview_last_ui_fps[camera_id] = 0.0
+        self._preview_diag_last_at[camera_id] = time.monotonic()
+        self._preview_diag_last_counts[camera_id] = (0, 0)
         if not camera.rtsp_url:
             message = "Edit this camera to add an RTSP URL."
             tile.preview_widget.set_message(message)
@@ -1217,7 +1558,17 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._preview_token += 1
         token = self._preview_token
         worker = self._preview_factory(camera.rtsp_url, token)
-        worker.set_analysis_enabled(self.tracking.snapshot()["enabled"])
+        if hasattr(worker, "set_decode_mode"):
+            worker.set_decode_mode("gstreamer")
+        if self.preview_diagnostics is not None and hasattr(worker, "set_diagnostics"):
+            worker.set_diagnostics(self.preview_diagnostics, camera.id, camera.name)
+        tracking = self.tracking.snapshot()
+        worker.set_analysis_enabled(
+            tracking["enabled"] and (
+                camera_id == self.profile.selected_camera_id
+                or tracking["cameras"].get(camera_id, {}).get("target_id") is not None
+            )
+        )
         self.tracking.set_source(camera_id, worker.analysis_frame_buffer)
         worker.set_max_size(tile.preview_widget.width(), tile.preview_widget.height())
         worker.signals.status_changed.connect(self._on_preview_status)
@@ -1243,6 +1594,11 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         self._last_preview_timestamps.pop(camera_id, None)
         self._preview_fps_started.pop(camera_id, None)
         self._preview_frames_drawn.pop(camera_id, None)
+        self._preview_displayed_total.pop(camera_id, None)
+        self._preview_recent_frames.pop(camera_id, None)
+        self._preview_last_ui_fps.pop(camera_id, None)
+        self._preview_diag_last_at.pop(camera_id, None)
+        self._preview_diag_last_counts.pop(camera_id, None)
 
     def _on_preview_size(self, camera_id: str, width: int, height: int) -> None:
         token = self._preview_tokens_by_camera.get(camera_id)
@@ -1265,12 +1621,36 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 self._last_preview_timestamps[camera_id] = timestamp
                 tile.preview_widget.set_frame(image)
                 self._preview_frames_drawn[camera_id] = self._preview_frames_drawn.get(camera_id, 0) + 1
+                self._preview_displayed_total[camera_id] = self._preview_displayed_total.get(camera_id, 0) + 1
+                recent = self._preview_recent_frames.get(camera_id)
+                if recent is not None and (not recent or timestamp - recent[-1][0] >= 0.2):
+                    recent.append((timestamp, image))
             elapsed = now - self._preview_fps_started.get(camera_id, now)
             frames = self._preview_frames_drawn.get(camera_id, 0)
             if elapsed >= 1.0 and frames:
-                tile.status_label.setText(f"Live preview · {frames / elapsed:.0f} FPS")
+                ui_fps = frames / elapsed
+                self._preview_last_ui_fps[camera_id] = ui_fps
+                backend = f" · {worker.decode_backend}" if getattr(worker, "decode_backend", "") else ""
+                tile.status_label.setText(f"Live preview · {ui_fps:.0f} FPS{backend}")
                 self._preview_fps_started[camera_id] = now
                 self._preview_frames_drawn[camera_id] = 0
+            last_log = self._preview_diag_last_at.get(camera_id, now)
+            if self.preview_diagnostics is not None and now - last_log >= 5.0:
+                displayed = self._preview_displayed_total.get(camera_id, 0)
+                decoded = getattr(worker, "published_frames", 0)
+                previous_displayed, previous_decoded = self._preview_diag_last_counts.get(camera_id, (0, 0))
+                self.preview_diagnostics.record(
+                    "display_summary", camera_id=camera_id,
+                    displayed_fps=round((displayed - previous_displayed) / (now - last_log), 1),
+                    decoded_fps=round((decoded - previous_decoded) / (now - last_log), 1),
+                    last_frame_age_ms=round((now - self._last_preview_timestamps[camera_id]) * 1000)
+                    if camera_id in self._last_preview_timestamps else None,
+                    backend=getattr(worker, "decode_backend", ""),
+                    moving=self.router.is_moving(camera_id),
+                    selected=camera_id == self.profile.selected_camera_id,
+                )
+                self._preview_diag_last_at[camera_id] = now
+                self._preview_diag_last_counts[camera_id] = (displayed, decoded)
 
     def _refresh_motion_state(self) -> None:
         try:
@@ -1283,6 +1663,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
 
     def _update_integrations(self) -> None:
         tracking = self.tracking.snapshot()
+        self._sync_analysis_sources(tracking)
         production = self.companion_monitor.snapshot()
         self.tracking.set_program(set(production["matched"]["program"]))
         status = tracking["model_status"]
@@ -1308,16 +1689,38 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             tile.preview_widget.set_tracking(state)
             if status == "ready":
                 count = len(state.get("candidates", []))
+                face_status = state.get("face_status", "off")
+                face_note = (
+                    " · Face learned" if state.get("face_learned") else
+                    " · Face unavailable" if face_status.startswith("unavailable:") else
+                    " · Face waiting" if tracking["options"]["use_face"] else ""
+                )
                 tile.tracking_label.setText(
                     f"AI {state.get('status', 'idle')} · {state.get('inference_fps', 0):.0f} FPS"
-                    f" · {count} person{'s' if count != 1 else ''}"
+                    f" · {count} person{'s' if count != 1 else ''}{face_note}"
                 )
+                tile.tracking_label.setToolTip(face_status)
             else:
                 tile.tracking_label.setText(f"AI {status}")
+                tile.tracking_label.setToolTip("")
             tile.preview_widget.set_tally([
                 label for group, label in (("program", "PGM"), ("preview", "PVW"), ("monitor", "MON"))
                 if camera_id in production["matched"][group]
             ])
+
+    def _sync_analysis_sources(self, tracking: dict | None = None) -> None:
+        tracking = tracking if tracking is not None else self.tracking.snapshot()
+        for camera_id, token in self._preview_tokens_by_camera.items():
+            worker = self._preview_workers.get(token)
+            if worker is None:
+                continue
+            state = tracking["cameras"].get(camera_id, {})
+            worker.set_analysis_enabled(
+                tracking["enabled"] and (
+                    camera_id == self.profile.selected_camera_id
+                    or state.get("target_id") is not None
+                )
+            )
 
     def _sync_dispatcher_state(self) -> None:
         epoch = self.router.control_epoch
@@ -1333,6 +1736,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             elif self.router.control_target in (None, camera_id):
                 self._manual.clear()
                 self._manual_focus = None
+                self._manual_focus_source = None
                 self._arm_takeover()
         with QtCore.QSignalBlocker(self.authority_action):
             self.authority_action.setChecked(self.router.authority == "external")
@@ -1370,9 +1774,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if tile is None:
             return
         tile.status_label.setText(message)
+        if self.preview_diagnostics is not None:
+            self.preview_diagnostics.record(
+                "preview_status", camera_id=camera_id, token=token, status=message
+            )
         self._preview_fps_started[camera_id] = time.monotonic()
         self._preview_frames_drawn[camera_id] = 0
-        if message != "Live preview":
+        if not message.startswith("Live preview"):
             tile.preview_widget.set_message(message)
 
     def _on_preview_finished(self, token: int) -> None:
@@ -1554,23 +1962,26 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         def pressed_edge(index: int) -> bool:
             return button_down(buttons, index) and not button_down(self._last_buttons, index)
 
-        if pressed_edge(mapping.stop_all_button):
+        def pressed_action(action: str) -> bool:
+            return any(pressed_edge(index) for index in mapping.buttons_for(action))
+
+        def down_action(action: str) -> bool:
+            return any(button_down(buttons, index) for index in mapping.buttons_for(action))
+
+        if pressed_action("stop_all"):
             self._stop_all_now()
             self._arm_takeover(axes, buttons)
             self._last_axes = axes
             self._last_buttons = buttons
             return
-        if pressed_edge(mapping.stop_button):
+        if pressed_action("stop_selected"):
             self._stop_now()
             self._arm_takeover(axes, buttons)
             self._last_axes = axes
             self._last_buttons = buttons
             return
-        for slot, button_index in enumerate((
-            mapping.stop_1_button, mapping.stop_2_button,
-            mapping.stop_3_button, mapping.stop_4_button,
-        )):
-            if pressed_edge(button_index):
+        for slot in range(MAX_CAMERAS):
+            if pressed_action(f"stop_{slot + 1}"):
                 if slot < len(self.profile.cameras):
                     self._stop_camera_by_id(self.profile.cameras[slot].id)
                     if self.profile.cameras[slot].id == self.router.selected_id:
@@ -1580,67 +1991,60 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 return
 
         selected_before = self.router.selected_id
-        previous_edge = pressed_edge(mapping.previous_button)
-        next_edge = pressed_edge(mapping.next_button)
+        previous_edge = pressed_action("previous_camera")
+        next_edge = pressed_action("next_camera")
         if previous_edge != next_edge and self.camera_list.count():
             delta = -1 if previous_edge else 1
             self.camera_list.setCurrentRow((self.camera_list.currentRow() + delta) % self.camera_list.count())
-        wheel_previous = any(pressed_edge(index) for index in (
-            mapping.wheel_previous_drive_button, mapping.wheel_previous_work_button
-        ))
-        wheel_next = any(pressed_edge(index) for index in (
-            mapping.wheel_next_drive_button, mapping.wheel_next_work_button
-        ))
+        wheel_previous = pressed_action("wheel_previous")
+        wheel_next = pressed_action("wheel_next")
         if wheel_previous != wheel_next:
             self._queue_camera_selection(-1 if wheel_previous else 1)
-        if pressed_edge(mapping.wheel_confirm_button) and self._pending_camera_id:
+        if pressed_action("wheel_confirm") and self._pending_camera_id:
             self._select_camera_by_id(self._pending_camera_id)
-        if pressed_edge(mapping.home_button):
+        if pressed_action("home"):
             self._send_action("home")
-        if pressed_edge(mapping.zoom_wide_button):
+        if pressed_action("zoom_wide"):
             self._send_action("zoom_wide")
-        if pressed_edge(mapping.autofocus_toggle_button):
+        if pressed_action("autofocus"):
             self._toggle_autofocus()
-        if pressed_edge(mapping.switch_mode_button):
+        if pressed_action("switch_mode"):
             self.switch_mode_button.setChecked(not self.switch_mode_button.isChecked())
-        if pressed_edge(mapping.trigger_switch_button):
+        if pressed_action("switch_camera"):
             self._switch_current()
-        if pressed_edge(mapping.target_previous_button):
+        if pressed_action("preview_glitch"):
+            self._mark_preview_glitch()
+        if pressed_action("target_previous"):
             self._cycle_target(-1)
-        if pressed_edge(mapping.target_next_button):
+        if pressed_action("target_next"):
             self._cycle_target(1)
-        if pressed_edge(mapping.target_confirm_button):
+        if pressed_action("target_confirm"):
             self._confirm_target()
-        if pressed_edge(mapping.tracking_release_button):
+        if pressed_action("tracking_release"):
             self._release_target()
-        if any(pressed_edge(index) for index in (
-            mapping.iris_close_button, mapping.iris_close_drive_button
-        )):
+        if pressed_action("iris_close"):
             self._iris_step("close")
-        if any(pressed_edge(index) for index in (
-            mapping.iris_open_button, mapping.iris_open_drive_button
-        )):
+        if pressed_action("iris_open"):
             self._iris_step("open")
-        if pressed_edge(mapping.auto_exposure_button):
+        if pressed_action("auto_exposure"):
             self._send_lens_action("exposure_auto")
-        for slot, button_index in enumerate((
-            mapping.camera_1_button, mapping.camera_2_button,
-            mapping.camera_3_button, mapping.camera_4_button,
-        )):
-            if button_index != mapping.trigger_switch_button and pressed_edge(button_index):
+        switch_buttons = set(mapping.buttons_for("switch_camera"))
+        for slot in range(MAX_CAMERAS):
+            if any(pressed_edge(index) for index in mapping.buttons_for(f"camera_{slot + 1}")
+                   if index not in switch_buttons):
                 self._select_row(slot)
                 break
         if self.router.selected_id != selected_before:
             self._arm_takeover(axes, buttons)
-        near_buttons = (mapping.focus_near_button, mapping.focus_near_drive_button)
-        far_buttons = (mapping.focus_far_button, mapping.focus_far_drive_button)
-        near_down = any(button_down(buttons, index) for index in near_buttons)
-        far_down = any(button_down(buttons, index) for index in far_buttons)
-        if self._manual_focus == "near" and (not near_down or far_down):
+        near_buttons = mapping.buttons_for("focus_near")
+        far_buttons = mapping.buttons_for("focus_far")
+        near_down = down_action("focus_near")
+        far_down = down_action("focus_far")
+        if self._manual_focus_source == "joystick" and self._manual_focus == "near" and (not near_down or far_down):
             self._manual_focus_released("near")
-        if self._manual_focus == "far" and (not far_down or near_down):
+        if self._manual_focus_source == "joystick" and self._manual_focus == "far" and (not far_down or near_down):
             self._manual_focus_released("far")
-        if near_down != far_down:
+        if near_down != far_down and self._manual_focus_source != "keyboard":
             direction = "near" if near_down else "far"
             if any(pressed_edge(index) for index in (near_buttons if near_down else far_buttons)):
                 self._manual_focus_pressed(direction, source="joystick")
@@ -1677,6 +2081,15 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             if "zoom_in" in self._manual or "zoom_out" in self._manual:
                 direction = "in" if "zoom_in" in self._manual else "out"
                 motion = replace(motion, zoom_dir=direction, zoom_speed=self.zoom_speed.value())
+        faster = "speed_faster" in self._keyboard_speed_holds
+        slower = "speed_slower" in self._keyboard_speed_holds
+        if faster != slower:
+            motion = replace(
+                motion,
+                pan_speed=(24 if faster else 1) if motion.pan_dir != 3 else 1,
+                tilt_speed=(20 if faster else 1) if motion.tilt_dir != 3 else 1,
+                zoom_speed=(7 if faster else 1) if motion.zoom_dir != "stop" else 0,
+            )
         if self._takeover_pending:
             if self._manual:
                 pass
@@ -1690,14 +2103,35 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                 return
             self._takeover_pending = False
         camera_id = self.router.selected_id
-        if (camera_id and not self._manual
-                and self.tracking.snapshot(camera_id)["cameras"].get(camera_id, {}).get("target_id") is not None
-                and CameraCommandDispatcher._is_neutral(motion)):
-            return
+        tracking_state = (
+            self.tracking.snapshot(camera_id)["cameras"].get(camera_id, {})
+            if camera_id is not None else {}
+        )
+        tracked = bool(camera_id and tracking_state.get("target_id") is not None)
+        neutral = CameraCommandDispatcher._is_neutral(motion)
+        if tracked and (connected or self._manual):
+            if neutral:
+                if not tracking_state.get("manual_paused"):
+                    return
+                if self._manual_focus_source == "joystick" and self._manual_focus:
+                    self._joystick_neutral_since.pop(camera_id, None)
+                    return
+                self._joystick_neutral_since.setdefault(camera_id, time.monotonic())
+            else:
+                self._joystick_neutral_since.pop(camera_id, None)
+                try:
+                    self.tracking.pause_for_manual(camera_id)
+                except OSError as exc:
+                    self.statusBar().showMessage(f"Could not pause AI tracking: {exc}")
+                    return
         try:
-            self.router.apply(motion, source="manual" if self._manual else "joystick")
+            applied = self.router.apply(motion, source="manual" if self._manual else "joystick")
             self._update_motion_indicators()
-        except OSError as exc:
+            if (applied and tracked and connected and neutral and not self._manual
+                    and time.monotonic() - self._joystick_neutral_since[camera_id] >= 0.25):
+                self.tracking.resume_after_manual(camera_id)
+                self._joystick_neutral_since.pop(camera_id, None)
+        except (OSError, PermissionError) as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
             self._arm_takeover(axes, buttons)
 
@@ -1723,7 +2157,8 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
                     return True
         return any(
             button_down(baseline_buttons, index) != button_down(buttons, index)
-            for index in (mapping.zoom_in_button, mapping.zoom_out_button)
+            for action in ("zoom_in", "zoom_out", "pan_left", "pan_right", "tilt_up", "tilt_down")
+            for index in mapping.buttons_for(action)
         )
 
     def _manual_pressed(self, direction: str) -> None:
@@ -1742,16 +2177,40 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             self._update_motion_indicators()
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA stop failed: {exc}")
+        camera_id = self.router.selected_id
+        if camera_id is not None:
+            self._schedule_manual_resume(camera_id)
         self._arm_takeover()
+
+    def _schedule_manual_resume(self, camera_id: str) -> None:
+        QtCore.QTimer.singleShot(260, lambda: self._resume_manual_if_idle(camera_id))
+
+    def _resume_manual_if_idle(self, camera_id: str) -> None:
+        if camera_id != self.router.selected_id or self._manual or self._manual_focus:
+            return
+        if self._connected:
+            motion = motion_from_joystick(
+                self._last_axes, self._last_buttons, self.profile.mapping,
+                self.pan_speed.value(), self.zoom_speed.value(),
+            )
+            if not CameraCommandDispatcher._is_neutral(motion):
+                return
+        try:
+            self.tracking.resume_after_manual(camera_id)
+        except (OSError, PermissionError) as exc:
+            self.statusBar().showMessage(f"Could not resume AI tracking: {exc}")
 
     def _stop_now(self) -> bool:
         self._manual.clear()
         self._manual_focus = None
+        self._manual_focus_source = None
         self._arm_takeover()
         try:
             if not self.router.stop():
                 self.statusBar().showMessage("External hardware control is active.")
                 return False
+            if self.router.selected_id is not None:
+                self.tracking.release(self.router.selected_id)
             self._update_motion_indicators()
             self.statusBar().showMessage("Selected camera stopped. Move the joystick to resume.")
             return True
@@ -1766,11 +2225,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         if camera_id == self.router.selected_id:
             self._manual.clear()
             self._manual_focus = None
+            self._manual_focus_source = None
             self._arm_takeover()
         try:
             if not self.router.stop_camera(camera_id):
                 self.statusBar().showMessage("External hardware control is active.")
                 return False
+            self.tracking.release(camera_id)
             self._update_motion_indicators()
             self.statusBar().showMessage(f"{camera.name} stopped.")
             return True
@@ -1781,11 +2242,13 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _stop_all_now(self) -> bool:
         self._manual.clear()
         self._manual_focus = None
+        self._manual_focus_source = None
         self._arm_takeover()
         try:
             if not self.router.stop_all():
                 self.statusBar().showMessage("External hardware control is active.")
                 return False
+            self.tracking.release_all()
             self._update_motion_indicators()
             self.statusBar().showMessage("All cameras stopped. Move the joystick to resume.")
             return True
@@ -1837,6 +2300,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             if mode == "Manual":
                 self.router.focus(None)
                 self._manual_focus = None
+                self._manual_focus_source = None
                 client.autofocus_on()
                 self._set_af_mode(camera.id, "Auto")
                 self.statusBar().showMessage(f"{camera.name}: autofocus on.")
@@ -1880,9 +2344,17 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
     def _manual_focus_pressed(self, direction: str, source: str = "manual") -> None:
         if not self._ensure_manual_focus():
             return
+        if self.router.selected_id is not None:
+            try:
+                if self.tracking.pause_for_manual(self.router.selected_id):
+                    self._joystick_neutral_since.pop(self.router.selected_id, None)
+            except OSError as exc:
+                self.statusBar().showMessage(f"Could not pause AI tracking: {exc}")
+                return
         try:
             self.router.focus(direction, source=source)
             self._manual_focus = direction
+            self._manual_focus_source = source
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA send failed: {exc}")
 
@@ -1894,10 +2366,16 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
         except OSError as exc:
             self.statusBar().showMessage(f"VISCA focus stop failed: {exc}")
         self._manual_focus = None
+        self._manual_focus_source = None
+        camera_id = self.router.selected_id
+        if camera_id is not None:
+            self._schedule_manual_resume(camera_id)
 
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if self._mapping_dialog is not None:
             self._mapping_dialog.reject()
+        QtWidgets.QApplication.instance().removeEventFilter(self)
+        self._release_keyboard_holds()
         self.poll_timer.stop()
         self.device_timer.stop()
         self.preview_timer.stop()
@@ -1924,4 +2402,7 @@ class ViscaControlWindow(QtWidgets.QMainWindow):
             if worker.is_alive():
                 worker.join(max(0.0, deadline - time.monotonic()))
         self._save_settings()
+        if self.preview_diagnostics is not None:
+            self.preview_diagnostics.record("app_closed")
+            self.preview_diagnostics.close()
         super().closeEvent(event)

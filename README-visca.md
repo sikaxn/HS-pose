@@ -19,6 +19,14 @@ If you do not already have a virtual environment, create one first with `py -m v
 
 The tracker uses the repository's `yolov8n-pose.pt` weight. It loads only after you enable **AI tracking** in the toolbar.
 
+For low-latency preview on Windows, install the 64-bit MSVC [GStreamer runtime](https://gstreamer.freedesktop.org/download/) and [PyGObject](https://pygobject.gnome.org/getting_started.html) for the Python environment that runs the app. Every preview starts with GStreamer, whether AI tracking is off or on. The decoder preference is NVIDIA `nvh264dec`, then Direct3D 11 `d3d11h264dec`, then GStreamer's software decoder. You can check the NVIDIA decoder from this virtual environment with:
+
+```powershell
+.\.venv\Scripts\python.exe -c "import gi; gi.require_version('Gst', '1.0'); from gi.repository import Gst; Gst.init([]); print(Gst.version_string(), bool(Gst.ElementFactory.find('nvh264dec')))"
+```
+
+If the bindings or GStreamer decoders are unavailable, the app records `gstreamer_unavailable` in the preview log and uses OpenCV software decoding. This fallback is selected when the preview opens; turning AI tracking on or off does not change the decoder.
+
 To try four simulated cameras without camera hardware or camera network traffic:
 
 ```powershell
@@ -29,20 +37,32 @@ Demo settings use a temporary profile, so your camera addresses and controller m
 
 Demo mode includes simulated people for target selection and tracking without a model or camera network traffic.
 
+## Windows transfer package
+
+Build the Windows 64-bit PyInstaller folder and ZIP from this repository's virtual environment:
+
+```powershell
+.\release_tools\build_windows.ps1
+```
+
+The ZIP is `dist\HS-Pose-Windows-x64.zip`. Extract the whole `HS-Pose` folder on the other Windows 11 PC and launch `HS-Pose.exe`. Keep its `_internal` folder beside the executable. The transfer build includes the pose weight and the CUDA-enabled PyTorch installed in the build environment. AI still loads only when **AI tracking** is enabled. A current NVIDIA driver is needed for CUDA inference. The 1650 PC also needs network access to the camera IPs and any configured Companion server. The current packaging recipe has not been updated or tested for the new GStreamer path, and this change has not been packaged; use the source app to test the GPU preview fix.
+
+If `visca_cameras.json` exists at build time, the ZIP includes a starter copy with the camera addresses, controller mapping, and Companion button IDs. The release script clears the HTTP API token, disables that API, and removes RTSP URL credentials from the starter copy. On first run, the app imports this profile and then saves live settings and `preview_diagnostics.log` under `%LOCALAPPDATA%\HS-Pose`. Check RTSP credentials and the Companion address on the destination PC. To package a different profile, update the local `visca_cameras.json` and rebuild.
+
 ## Use
 
 1. Configure up to **four cameras** with an IPv4 address, VISCA UDP port, and RTSP preview URL. The default VISCA port is **52381**. On first launch, the controller imports the matching VISCA address and RTSP URL from the existing `config.json`. New cameras suggest `rtsp://<camera-ip>:554/live/av0`; edit the path if needed. The local profile already includes `10.0.0.181` and `10.0.0.177`.
 2. All four preview tiles remain live. The **blue border** marks the camera controlled by the joystick and manual buttons. Click a preview, select it in the list, or use **Ctrl+1** through **Ctrl+4**. Each tile shows its preview FPS and camera reported **AF ON / AF OFF** and **IRIS AUTO / IRIS MANUAL** states. **IRIS ?** means the camera did not report a usable exposure mode, or it reported Bright mode, which does not unambiguously identify iris control.
-3. Select a USB joystick. Open **Map controller…** to assign axes and buttons. Each row has a **Learn** button. For an analog axis, click Learn and move in the requested direction; the app detects both the axis and its polarity. Every analog axis also has an **Invert** checkbox. For a button, Learn captures the next new press. Use **Off** for an unassigned control. The mapping window stops the selected camera while it captures inputs; other cameras already moving continue.
+3. Select a USB joystick. Open **Settings** to assign axes, up to five physical buttons per action, and keyboard shortcuts. Button slots display the physical button number starting at **1**; **Off** leaves a slot unassigned. For an analog axis, click Learn and move in the requested direction; the app detects the axis and polarity. Every analog axis has an **Invert** option. The Movement page also accepts button alternatives for pan, tilt, zoom, and fast/slow PTZ speed. Button Learn captures the next new press. The settings window stops the selected camera while it captures inputs; other cameras already moving continue.
 4. Switching cameras leaves the previous camera moving. A small, deliberate pan, tilt, or zoom change takes control of the selected camera from the stick's position at selection; a stationary stick leaves existing motion alone. Moving the stick to neutral stops the selected camera's prior motion. Each moving preview shows **MOVING**. Map separate joystick buttons for **Stop selected**, **Stop camera 1–4**, and **Stop all**. On screen, **STOP CAM** and **Ctrl+Space** stop the selected camera, each tile's **■** stops that camera, and **STOP ALL** stops every camera. A joystick disconnect stops motion owned by that joystick, including deselected cameras. Closing the app stops software controlled cameras.
 
 The toolbar's **Hand over to keypad** action stops all software motion and prevents new software PTZ commands. **Reclaim software control** restores commands after the joystick returns to neutral. The external keypad must operate independently of HS-pose; actual handover behavior still needs validation with camera hardware.
 
-The toolbar's **View** menu can hide buttons, hide the camera sidebar, and show or hide empty camera slots. Unconfigured slots start hidden. These view choices are saved in the local profile. **Map controller** stays on the toolbar, and the active camera appears in the status bar when the sidebar and controls are hidden. With two cameras, the previews rearrange to use the available width and height.
+The toolbar's **View** menu and the **Display** page in Settings can hide controls, hide the camera sidebar, and show or hide empty camera slots. Unconfigured slots start hidden. These view choices are saved in the local profile. **Settings** stays on the toolbar, and the active camera appears in the status bar when the sidebar and controls are hidden. With two cameras, the previews rearrange to use the available width and height.
 
 ### SimTask FarmStick X defaults
 
-The app recognizes this stick and maps the mini-stick vertical axis to zoom and the main Z twist to PTZ speed. Centered Z uses the speed values shown in the main window. The orange wheel's up/down signals differ between **Drive** and **Work** modes: either mode moves an orange pending selection, and pressing the wheel inward confirms it. The selected camera remains in control until confirmation.
+The app recognizes this stick and maps the mini-stick vertical axis to zoom and the main Z twist to PTZ speed. Centered Z uses the speed values shown in the main window. The orange wheel reports different button numbers in its two physical modes, so its previous and next actions have two button alternatives in Settings. There is no software mode setting. Either wheel signal moves an orange pending selection, and pressing the wheel inward confirms it. The selected camera remains in control until confirmation.
 
 | Physical control | Action |
 | --- | --- |
@@ -50,16 +70,22 @@ The app recognizes this stick and maps the mini-stick vertical axis to zoom and 
 | Mini-stick up/down | Zoom in/out |
 | Mini-stick press (button 26) | Full wide zoom |
 | Z twist | PTZ speed |
-| Orange wheel up/down | Queue previous/next camera in Drive or Work mode |
+| Orange wheel up/down | Queue previous/next camera with either reported button number |
 | Orange wheel press (button 25) | Confirm queued camera |
 | Button 21 | Home |
 | Button 19 | Toggle autofocus |
-| Buttons 27 / 28 (Drive) or 34 / 35 (Work) | Iris close / open, with AF switched off first |
-| Buttons 29 / 30 (Drive) or 36 / 37 (Work) | Focus near / far while held, with AF switched off first |
+| Buttons 27 / 28 or 34 / 35 | Iris close / open, with AF switched off first |
+| Buttons 29 / 30 or 36 / 37 | Focus near / far while held, with AF switched off first |
 
-Iris adjustment switches exposure to manual and updates the iris badge immediately. Use **Auto exposure** in the main window to restore automatic exposure. The badge also refreshes from each camera's VISCA exposure mode inquiry. You can change any of these defaults in **Map controller…**, including invert for each analog axis.
+Iris adjustment switches exposure to manual and updates the iris badge immediately. Use **Auto exposure** in the main window to restore automatic exposure. The badge also refreshes from each camera's VISCA exposure mode inquiry. You can change any of these defaults in **Settings**, including invert for each analog axis. Older profiles' alternate button numbers migrate into the same action's button slots.
 
 Each preview reconnects automatically if its stream drops; its ↻ button retries immediately. Video decoding and AF/iris status inquiries run in background threads, and the window draws the newest frame without loading AI models. The on-screen controls work without a joystick. Hold a direction, zoom, or focus button to move; release it to stop while that camera remains selected. **Check selected camera** sends a VISCA power inquiry. The app saves cameras, RTSP URLs, and mappings to the ignored local `visca_cameras.json`, separately from the pose viewer's configuration. An RTSP password in that URL is stored as plain text.
+
+On Windows, previews open through GStreamer from startup. It tries NVIDIA and Direct3D 11 hardware decoders before its software decoder. If GStreamer is missing, OpenCV software decoding is used. Turning AI tracking on or off only changes which frames reach the pose model; it does not reconnect or change the preview decoder. The GStreamer path avoids the corrupt frames seen with OpenCV's D3D11 decoder during fast camera motion and CUDA inference. The preview status shows **GPU GStreamer**, **CPU GStreamer**, or **CPU** beside FPS. GStreamer prefers RTSP over TCP and uses a one-frame sink that drops stale frames. OpenCV fallback also uses TCP with low buffering by default; an existing `OPENCV_FFMPEG_CAPTURE_OPTIONS` environment variable overrides its defaults. AI receives a separate, rate-limited 640×360 frame from the selected or tracked cameras.
+
+If the preview shows block corruption or vertical streaks, press **Ctrl+Shift+G** while it is visible, choose **View → Mark preview glitch**, or learn a spare joystick button for **Mark preview glitch** in **Settings**. The app saves the recent decoded frames and a screenshot of each preview in `preview_diagnostics/`, plus a timestamped marker in `preview_diagnostics.log` beside `visca_cameras.json`. The log also records the active decoder name, source and displayed FPS, frame stalls, timestamp gaps, internal GStreamer pipeline lag, and reconnects every five seconds. Pipeline lag does not include camera encoding or display delay. Use **View → Open preview log** to open it. Send the log and the images with the same marker timestamp when reporting a glitch. Native FFmpeg warnings still print to the terminal; include those lines if they appear. RTSP passwords are not written to the diagnostic log.
+
+For a repeatable local test with the first two configured cameras, run `python -m tools.live_preview_probe --move` from the repository's virtual environment. It enables AI, briefly pans each camera in both directions, and saves logs and images under `%LOCALAPPDATA%\HS-Pose\live_probe_*`. Omit `--move` to test without camera motion.
 
 The camera must support VISCA over IP on the configured UDP port and provide an RTSP stream for the preview.
 
@@ -67,17 +93,21 @@ The camera must support VISCA over IP on the configured UDP port and provide an 
 
 1. Click **AI tracking**. The first load may take a few seconds; the toolbar shows loading, ready, or an error. Manual PTZ and previews continue while it loads.
 2. Select a camera. Its preview shows numbered person boxes. Click a box or use **Previous person** and **Next person**; then press **Track selected**. The lock belongs to that camera, so selecting another camera does not release it.
-3. Use **Release tracking**, a manual pan/tilt/zoom or focus move, a camera stop, **STOP ALL**, or hardware handover to release a lock. If a person disappears or a preview stalls, the affected camera stops. The tracker can resume when the same person is detected again; reconnecting a preview releases its old lock.
+3. Moving the joystick or holding a mapped keyboard direction temporarily pauses AI PTZ on the selected camera without forgetting its person. When the controls are released, the camera stops manual motion; after 250 ms at neutral, tracking resumes on the same pose ID if it is visible. If that ID is gone, it waits for the person; with **Use face** enabled and a learned face, it can reacquire a new pose ID for that person. Resuming rebases the framing anchor at the person's current location. **Release tracking**, a camera stop, **STOP ALL**, or hardware handover cancels the lock. If a person disappears or a preview stalls during AI control, the affected camera stops. Reconnecting a preview releases its old lock.
 
-The **Map controller** window has learnable buttons for previous/next person, confirm tracking, and release tracking. The orange wheel's camera selection stays as configured unless you remap it. Each preview reports AI state and measured inference FPS. One model is shared across cameras; selected cameras are inferred, tracked program cameras get higher priority, and tracked background cameras continue at a lower rate. Off-air cameras without a target are not inferred until selected. Tracking speed is capped by the main PTZ speed controls; program cameras use gentler pan and tilt.
+The **Tracking** page in Settings and the on-screen tracking controls provide **Use face**, **Use zoom**, **Anchor** (head, half body, full body), **Sensitivity**, **Show skeleton**, and **Reset face**. Face matching uses the existing optional InsightFace and ONNX Runtime dependencies listed in `requirement.txt`; its model loads only when face matching is enabled and a person is selected. The preview label reports whether a face has been learned or whether the backend is unavailable. Settings also has assignable joystick buttons and keyboard shortcuts for previous/next person, confirm tracking, and release tracking. Each preview reports AI state and measured inference FPS. One pose model is shared across cameras; selected cameras are inferred, tracked program cameras get higher priority, and tracked background cameras continue at a lower rate. Off-air cameras without a target are not inferred until selected. Tracking speed is capped by the main PTZ speed controls; program cameras use gentler pan and tilt.
 
-AI needs a person in the RTSP preview. Cameras without a preview still support manual VISCA control. Face identity matching and automatic target selection are not part of this integration.
+AI needs a person in the RTSP preview. Cameras without a preview still support manual VISCA control. Face matching can recover an operator-selected target; the app does not choose a person to track automatically.
+
+### Why the older viewer can feel faster
+
+`app.py` opens one GStreamer camera and displays frames after its inference pass. The camera desk decodes and paints every configured preview continuously, while a separate shared pose worker analyzes the selected or tracked streams. Two 1080p60 previews require far more frame copies, resizing, and Qt painting than one viewer stream. The camera desk also polls joystick, camera status, and Companion. Its preview FPS and AI inference FPS are different measurements: a preview near 60 FPS can still have tracking near 8 FPS. The pose model on this Windows PC runs on CUDA; the main difference is concurrent video and UI work. Enabling face recognition adds a separate CPU inference step when learning or reacquiring a face.
 
 ## Bitfocus Companion
 
 Open **Companion** in the toolbar, enable it, and set Companion's HTTP address (for example `http://127.0.0.1:8000`). Enter Companion variable references for **Program**, **Preview**, and **AUX / monitor**, such as `$(atem:pgm1_input_id)` or `$(custom:preview)`. In the **Shared source values** tab, enter the exact values that identify each camera. Comma-separated aliases allow several values per camera. If Companion exposes separate per-camera tally flags, use the **Per-camera tally flags** tab. Each Program, Preview, or Monitor flag has its own variable and accepted values, such as `$(vmix:input_3_mix_1_tally_program)` and `true, 1, on`. The preview badges show **PGM**, **PVW**, and **MON** when values match. Unknown or disconnected values clear the affected badges; camera control continues.
 
-In the **Camera commands** tab, assign each camera's **Preview**, **Program direct cut**, and **Program transition** Companion buttons in `page/row/column` form. Select a camera and press the **trigger** or **TAKE** to put it on program. The **MODE: CUT / MODE: TRANS** button changes how the trigger and TAKE behave; map a physical mode button with **Map controller…** if desired. **TO PREVIEW** explicitly sends the selected camera to preview. In **single operator** mode, selecting a camera also presses its Preview button. In **split operator** mode, selection presses its AUX button instead. A blank location disables that route. Tally changes do not reassign the joystick. Companion can deliberately select a camera through the HS-pose HTTP API. This works with any switcher for which Companion exposes variables and actions. The integration uses [Companion's HTTP Remote Control](https://companion.free/user-guide/v5.1/remote-control/http-remote-control/) endpoints.
+In the **Camera commands** tab, assign each camera's **Preview**, **Program direct cut**, and **Program transition** Companion buttons in `page/row/column` form. Select a camera and press the **trigger** or **TAKE** to put it on program. The **MODE: CUT / MODE: TRANS** button changes how the trigger and TAKE behave; assign a physical mode button in **Settings** if desired. **TO PREVIEW** explicitly sends the selected camera to preview. In **single operator** mode, selecting a camera also presses its Preview button. In **split operator** mode, selection presses its AUX button instead. A blank location disables that route. Tally changes do not reassign the joystick. Companion can deliberately select a camera through the HS-pose HTTP API. This works with any switcher for which Companion exposes variables and actions. The integration uses [Companion's HTTP Remote Control](https://companion.free/user-guide/v5.1/remote-control/http-remote-control/) endpoints.
 
 On this Windows setup, Companion page **17 (HS-Pose)** is configured for the two vMix inputs. The ignored local profile maps Camera 1 (`10.0.0.181`) to vMix input 3 and Camera 2 (`10.0.0.177`) to input 4, including their program and preview tally flags. The transition buttons use a 1000 ms Fade.
 

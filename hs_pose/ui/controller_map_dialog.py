@@ -17,6 +17,9 @@ AXIS_BINDINGS = (
 )
 
 BUTTON_GROUPS = (
+    ("Diagnostics", (
+        ("preview_glitch_button", "Mark preview glitch and save recent frames"),
+    )),
     ("Production switching", (
         ("trigger_switch_button", "Trigger · switch selected camera"),
         ("switch_mode_button", "Toggle CUT / TRANSITION mode"),

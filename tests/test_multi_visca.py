@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib import error as url_error, request as url_request
@@ -10,18 +11,19 @@ from urllib import error as url_error, request as url_request
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
-from PyQt5 import QtGui, QtWidgets
+from PyQt5 import QtCore, QtGui, QtTest, QtWidgets
 
 from hs_pose.joystick_input import JoystickDevice
 from hs_pose.command_dispatcher import CameraCommandDispatcher, ControlAuthorityError
-from hs_pose.demo_cameras import DemoCameraState, DemoPreviewWorker, DemoViscaClient, demo_profile
+from hs_pose.demo_cameras import DemoCameraState, DemoPoseModel, DemoPreviewWorker, DemoViscaClient, demo_profile
 from hs_pose.http_api import HttpApiServer
 from hs_pose.multi_visca import (
-    Camera, ControllerProfile, JoystickMapping, Motion, ViscaRouter,
+    Camera, ControllerProfile, JoystickMapping, Motion, TrackingSettings, ViscaRouter,
     farmstick_mapping, load_profile, motion_from_joystick, save_profile,
 )
 from hs_pose.preview_worker import PreviewWorker
 from hs_pose.ui.controller_map_dialog import ControllerMapDialog, InputLearner
+from hs_pose.ui.control_settings_dialog import ControlSettingsDialog
 from hs_pose.ui.visca_control_window import CameraDialog, ViscaControlWindow
 from hs_pose.visca_over_ip import ViscaOverIpClient
 
@@ -149,6 +151,28 @@ class TestMotion(unittest.TestCase):
         self.assertEqual((mapping.iris_close_drive_button, mapping.iris_open_drive_button,
                           mapping.focus_near_drive_button, mapping.focus_far_drive_button),
                          (26, 27, 28, 29))
+
+    def test_five_buttons_can_share_an_action_and_drive_analog_direction(self):
+        mapping = JoystickMapping(
+            pan_axis=0, button_bindings={
+                "pan_right": (10, 11, 12, 13, 14),
+                "wheel_previous": (31, 37),
+                "zoom_in": (20, 26),
+            },
+        )
+        self.assertEqual(mapping.buttons_for("pan_right"), (10, 11, 12, 13, 14))
+        self.assertEqual(mapping.buttons_for("wheel_previous"), (31, 37))
+        buttons = [False] * 40
+        buttons[14] = True
+        buttons[26] = True
+        motion = motion_from_joystick([0.0, 0.0], buttons, mapping, 8, 2)
+        self.assertEqual((motion.pan_dir, motion.pan_speed, motion.zoom_dir), (2, 8, "in"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "profile.json"
+            save_profile(ControllerProfile(mapping=mapping), path)
+            loaded = load_profile(path).mapping
+            self.assertEqual(loaded.buttons_for("pan_right"), mapping.buttons_for("pan_right"))
+            self.assertEqual(loaded.buttons_for("wheel_previous"), (31, 37))
 
 
 class TestInputLearner(unittest.TestCase):
@@ -437,6 +461,75 @@ class TestTransport(unittest.TestCase):
 
 
 class TestPreviewWorker(unittest.TestCase):
+    def test_d3d11_open_failure_falls_back_to_software(self):
+        captures = []
+
+        class FakeCapture:
+            def __init__(self, opened):
+                self.opened = opened
+                self.released = False
+
+            def isOpened(self):
+                return self.opened
+
+            def release(self):
+                self.released = True
+
+        def open_capture(_url, _backend, params):
+            capture = FakeCapture(opened=len(captures) > 0)
+            captures.append((capture, params))
+            return capture
+
+        fake_cv2 = SimpleNamespace(
+            CAP_FFMPEG=1900, CAP_PROP_OPEN_TIMEOUT_MSEC=1,
+            CAP_PROP_READ_TIMEOUT_MSEC=2, CAP_PROP_HW_ACCELERATION=3,
+            VIDEO_ACCELERATION_D3D11=4, VideoCapture=open_capture,
+        )
+        fake_os = SimpleNamespace(name="nt", environ={})
+        with patch("hs_pose.preview_worker.os", fake_os):
+            worker = PreviewWorker("rtsp://example.test/live", 1)
+            self.assertEqual(worker.decode_mode, "gstreamer")
+            worker.set_decode_mode("auto")
+            capture = worker._open_capture(fake_cv2)
+
+        self.assertIs(capture, captures[1][0])
+        self.assertTrue(captures[0][0].released)
+        self.assertEqual(captures[0][1][-2:], [3, 4])
+        self.assertNotIn(3, captures[1][1])
+        self.assertEqual(worker.decode_backend, "CPU")
+        self.assertIn("rtsp_transport;tcp", fake_os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"])
+
+        cpu_worker = PreviewWorker("rtsp://example.test/live", 2)
+        cpu_worker.set_decode_mode("cpu")
+        with patch("hs_pose.preview_worker.os", fake_os):
+            self.assertTrue(cpu_worker._open_capture(fake_cv2).isOpened())
+        self.assertNotIn(fake_cv2.CAP_PROP_HW_ACCELERATION, captures[-1][1])
+        self.assertEqual(cpu_worker.decode_backend, "CPU")
+
+        gst_worker = PreviewWorker("rtsp://example.test/live", 3)
+        gst_worker.set_decode_mode("gstreamer")
+        with patch("hs_pose.preview_worker.os", fake_os), \
+                patch.dict("sys.modules", {"hs_pose.gstreamer": None}):
+            self.assertTrue(gst_worker._open_capture(fake_cv2).isOpened())
+        self.assertEqual(gst_worker.decode_mode, "cpu")
+        self.assertEqual(gst_worker.decode_backend, "CPU")
+        self.assertNotIn(fake_cv2.CAP_PROP_HW_ACCELERATION, captures[-1][1])
+
+        retry_worker = PreviewWorker("rtsp://example.test/live", 4)
+        retry_worker.set_decode_mode("gstreamer")
+        capture_count = len(captures)
+
+        def stream_unavailable(_url):
+            raise RuntimeError("RTSP stream is temporarily unavailable")
+
+        fake_gst = SimpleNamespace(GstPreviewCapture=stream_unavailable)
+        with patch("hs_pose.preview_worker.os", fake_os), \
+                patch.dict("sys.modules", {"hs_pose.gstreamer": fake_gst}):
+            with self.assertRaisesRegex(RuntimeError, "temporarily unavailable"):
+                retry_worker._open_capture(fake_cv2)
+        self.assertEqual(retry_worker.decode_mode, "gstreamer")
+        self.assertEqual(len(captures), capture_count)
+
     def test_latest_frame_buffer_can_publish_faster_than_15_fps(self):
         frame = np.zeros((24, 32, 3), dtype=np.uint8)
 
@@ -459,6 +552,36 @@ class TestPreviewWorker(unittest.TestCase):
         self.assertFalse(worker.is_alive())
         self.assertGreater(worker.published_frames, 18)
         self.assertIsNotNone(worker.frame_buffer.get_latest())
+
+    def test_ai_feed_is_small_and_rate_limited_without_slowing_preview(self):
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+
+        class FastCapture:
+            def isOpened(self):
+                return True
+
+            def read(self):
+                time.sleep(0.005)
+                return True, frame
+
+            def release(self):
+                pass
+
+        worker = PreviewWorker("rtsp://127.0.0.1/test", 1, capture_factory=lambda _: FastCapture())
+        worker.set_analysis_enabled(True)
+        worker.start()
+        try:
+            time.sleep(0.65)
+            latest = worker.analysis_frame_buffer.get_latest()
+        finally:
+            worker.stop()
+            worker.join(2.0)
+
+        self.assertIsNotNone(latest)
+        self.assertEqual(latest[0].shape, (360, 480, 3))
+        self.assertGreater(worker.published_frames, worker.analysis_published_frames * 3)
+        self.assertGreaterEqual(worker.analysis_published_frames, 3)
+        self.assertLessEqual(worker.analysis_published_frames, 11)
 
 
 class TestProfileAndUi(unittest.TestCase):
@@ -494,13 +617,102 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertGreater(states[profile.cameras[0].host].snapshot()[0], 0)
             window.close()
 
+    def test_ai_feed_only_copies_selected_or_tracked_cameras(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:2]
+        states = {camera.host: DemoCameraState(number) for number, camera in enumerate(profile.cameras, 1)}
+
+        class RecordingPreviewWorker(DemoPreviewWorker):
+            decode_mode = "auto"
+
+            def __init__(self, url, token, states):
+                super().__init__(url, token, states)
+                self.mode_changes = []
+
+            def set_decode_mode(self, mode):
+                self.decode_mode = mode
+                self.mode_changes.append(mode)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(),
+                ViscaRouter(client_factory=lambda camera: DemoViscaClient(camera, states[camera.host])),
+                preview_factory=lambda url, token: RecordingPreviewWorker(url, token, states),
+                tracking_model_factory=lambda: DemoPoseModel(
+                    states, {camera.id: camera.host for camera in profile.cameras}
+                ),
+            )
+            try:
+                workers = {
+                    camera.id: window._preview_workers[window._preview_tokens_by_camera[camera.id]]
+                    for camera in profile.cameras
+                }
+                self.assertTrue(all(worker.decode_mode == "gstreamer" for worker in workers.values()))
+                self.assertTrue(all(worker.mode_changes == ["gstreamer"] for worker in workers.values()))
+
+                window.ai_action.setChecked(True)
+                self.assertTrue(workers[profile.cameras[0].id]._analysis_enabled)
+                self.assertFalse(workers[profile.cameras[1].id]._analysis_enabled)
+                self.assertTrue(all(worker.decode_mode == "gstreamer" for worker in workers.values()))
+                self.assertTrue(all(worker.mode_changes == ["gstreamer"] for worker in workers.values()))
+
+                window._select_camera_by_id(profile.cameras[1].id)
+                self.assertFalse(workers[profile.cameras[0].id]._analysis_enabled)
+                self.assertTrue(workers[profile.cameras[1].id]._analysis_enabled)
+
+                tracking = window.tracking.snapshot()
+                tracking["cameras"][profile.cameras[0].id]["target_id"] = 1
+                window._sync_analysis_sources(tracking)
+                self.assertTrue(workers[profile.cameras[0].id]._analysis_enabled)
+                self.assertTrue(workers[profile.cameras[1].id]._analysis_enabled)
+                window.ai_action.setChecked(False)
+                self.assertTrue(all(worker.decode_mode == "gstreamer" for worker in workers.values()))
+                self.assertTrue(all(worker.mode_changes == ["gstreamer"] for worker in workers.values()))
+            finally:
+                window.close()
+
+    def test_glitch_marker_saves_recent_frames_and_log(self):
+        profile = demo_profile()
+        states = {camera.host: DemoCameraState(number) for number, camera in enumerate(profile.cameras, 1)}
+        client_factory = lambda camera: DemoViscaClient(camera, states[camera.host])
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            joystick = FakeJoystick()
+            joystick.devices = []
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=client_factory),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=client_factory,
+            )
+            try:
+                window.show()
+                deadline = time.monotonic() + 1.5
+                while time.monotonic() < deadline:
+                    self.app.processEvents()
+                    window._draw_preview_frame()
+                    if window._preview_recent_frames.get(profile.cameras[0].id):
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(window._preview_recent_frames.get(profile.cameras[0].id))
+                window._mark_preview_glitch()
+                log_text = window.preview_diagnostics.path.read_text(encoding="utf-8")
+                events = [json.loads(line) for line in log_text.splitlines()]
+                self.assertIn("glitch_mark", [event["event"] for event in events])
+                self.assertTrue(any(event["event"] == "glitch_camera" and event["images"] for event in events))
+                self.assertTrue(list(window.preview_diagnostics.image_dir.glob("*.jpg")))
+            finally:
+                window.close()
+
     def test_profile_round_trip_and_invalid_camera_skip(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cameras.json"
             profile = ControllerProfile(
                 cameras=[Camera("a", "Stage left", "127.0.0.1")],
                 selected_camera_id="a",
-                mapping=JoystickMapping(zoom_axis=2),
+                mapping=JoystickMapping(zoom_axis=2, preview_glitch_button=7),
                 api_enabled=True, api_host="0.0.0.0", api_port=9000, api_token="test-token",
             )
             save_profile(profile, path)
@@ -653,6 +865,140 @@ class TestProfileAndUi(unittest.TestCase):
         self.assertTrue(dialog.mapping_result.invert_zoom)
         self.assertEqual(dialog.mapping_result.home_button, 1)
         dialog.close()
+
+    def test_settings_panel_saves_five_buttons_shortcuts_tracking_and_display(self):
+        dialog = ControlSettingsDialog(
+            farmstick_mapping(), TrackingSettings(),
+            {"show_sidebar": True, "show_controls": True,
+             "show_empty_cameras": False},
+        )
+        try:
+            self.assertEqual(dialog.page_list.count(), 10)
+            self.assertEqual(dialog._button_slots["wheel_previous"][0].value(), 32)
+            self.assertEqual(dialog._button_slots["wheel_previous"][1].value(), 38)
+            for slot, number in enumerate((3, 5, 7, 9, 11)):
+                dialog._button_slots["pan_right"][slot].setValue(number)
+            dialog.receive_input(([0.0] * 5, [False] * 40))
+            dialog._start_learn("home", "button", 1)
+            pressed = [False] * 40
+            pressed[11] = True
+            dialog.receive_input(([0.0] * 5, pressed))
+            self.assertEqual(dialog._button_slots["home"][1].value(), 12)
+            dialog._shortcut_widgets["home"].setKeySequence(QtGui.QKeySequence("Ctrl+H"))
+            dialog.use_face.setChecked(True)
+            dialog.anchor_mode.setCurrentIndex(dialog.anchor_mode.findData("head"))
+            dialog.sensitivity.setValue(74)
+            dialog.show_skeleton.setChecked(True)
+            dialog.show_sidebar.setChecked(False)
+            dialog._save()
+            self.assertEqual(dialog.mapping_result.buttons_for("pan_right"), (2, 4, 6, 8, 10))
+            self.assertEqual(dialog.mapping_result.buttons_for("wheel_previous"), (31, 37))
+            self.assertEqual(dialog.mapping_result.buttons_for("home"), (20, 11))
+            self.assertEqual(dialog.mapping_result.shortcut_for("home"), "Ctrl+H")
+            self.assertTrue(dialog.tracking_result.use_face)
+            self.assertEqual(dialog.tracking_result.anchor_mode, "head")
+            self.assertEqual(dialog.tracking_result.sensitivity, 74)
+            self.assertTrue(dialog.tracking_result.show_skeleton)
+            self.assertFalse(dialog.view_result["show_sidebar"])
+        finally:
+            dialog.close()
+
+    def test_joystick_motion_pauses_and_neutral_resumes_selected_person(self):
+        profile = demo_profile()
+        states = {camera.host: DemoCameraState(number) for number, camera in enumerate(profile.cameras, 1)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+
+        class FixedModel:
+            def detect(self, _frame, _camera_id):
+                return [(0.35, 0.25, 0.55, 0.75, 0.9)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients, tracking_model_factory=FixedModel,
+            )
+            try:
+                window.ai_action.setChecked(True)
+                camera_id = profile.cameras[0].id
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    self.app.processEvents()
+                    snapshot = window.tracking.snapshot(camera_id)
+                    if snapshot["model_status"] == "ready" and snapshot["cameras"][camera_id]["candidates"]:
+                        break
+                    time.sleep(0.01)
+                window._cycle_target(1)
+                window._confirm_target()
+                self.assertEqual(window.tracking.snapshot(camera_id)["cameras"][camera_id]["target_id"], 1)
+                window._takeover_pending = False
+                window._apply_inputs([0.8, 0.0], [False] * 8, connected=True)
+                state = window.tracking.snapshot(camera_id)["cameras"][camera_id]
+                self.assertEqual(state["target_id"], 1)
+                self.assertTrue(state["manual_paused"])
+                self.assertEqual(window.router.owner(camera_id), "joystick")
+                window._apply_inputs([0.0, 0.0], [False] * 8, connected=True)
+                time.sleep(0.27)
+                window._apply_inputs([0.0, 0.0], [False] * 8, connected=True)
+                state = window.tracking.snapshot(camera_id)["cameras"][camera_id]
+                self.assertEqual(state["target_id"], 1)
+                self.assertFalse(state["manual_paused"])
+                self.assertEqual(state["status"], "tracking")
+            finally:
+                window.close()
+
+    def test_keyboard_movement_pauses_and_resumes_tracking(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:1]
+        profile.mapping = JoystickMapping(keyboard_shortcuts={"pan_right": "R"})
+        states = {camera.host: DemoCameraState(1) for camera in profile.cameras}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+
+        class FixedModel:
+            def detect(self, _frame, _camera_id):
+                return [(0.35, 0.25, 0.55, 0.75, 0.9)]
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients, tracking_model_factory=FixedModel,
+            )
+            try:
+                window.show()
+                window.activateWindow()
+                window.ai_action.setChecked(True)
+                camera_id = profile.cameras[0].id
+                deadline = time.monotonic() + 2
+                while time.monotonic() < deadline:
+                    self.app.processEvents()
+                    snapshot = window.tracking.snapshot(camera_id)
+                    if snapshot["model_status"] == "ready" and snapshot["cameras"][camera_id]["candidates"]:
+                        break
+                    time.sleep(0.01)
+                window._cycle_target(1)
+                window._confirm_target()
+                QtTest.QTest.keyPress(window, QtCore.Qt.Key_R)
+                self.app.processEvents()
+                state = window.tracking.snapshot(camera_id)["cameras"][camera_id]
+                self.assertTrue(state["manual_paused"])
+                self.assertEqual(state["target_id"], 1)
+                QtTest.QTest.keyRelease(window, QtCore.Qt.Key_R)
+                deadline = time.monotonic() + 1
+                while time.monotonic() < deadline:
+                    self.app.processEvents()
+                    state = window.tracking.snapshot(camera_id)["cameras"][camera_id]
+                    if state["status"] == "tracking":
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(state["status"], "tracking")
+                self.assertEqual(state["target_id"], 1)
+            finally:
+                window.close()
 
     def test_window_switch_latches_motion_and_gentle_joystick_takes_over(self):
         with tempfile.TemporaryDirectory() as directory:
