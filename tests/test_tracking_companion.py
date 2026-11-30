@@ -351,12 +351,14 @@ class CompanionTests(unittest.TestCase):
             switching.start()
             self.assertEqual(switching.switch_camera("a", "cut"), "17/1/1")
             self.assertEqual(switching.switch_camera("a", "transition"), "17/2/1")
+            self.assertEqual(switching.press_button("17/3/1"), "17/3/1")
             deadline = time.monotonic() + 1
-            while ("POST", "/api/location/17/2/1/press") not in received and time.monotonic() < deadline:
+            while ("POST", "/api/location/17/3/1/press") not in received and time.monotonic() < deadline:
                 time.sleep(0.01)
             switching.stop()
             self.assertIn(("POST", "/api/location/17/1/1/press"), received)
             self.assertIn(("POST", "/api/location/17/2/1/press"), received)
+            self.assertIn(("POST", "/api/location/17/3/1/press"), received)
             self.assertEqual(CompanionClient(config.base_url).read_variable("$(custom:preview)"), "Camera A")
             outgoing_only = CompanionMonitor(CompanionConfig(
                 enabled=True, base_url=config.base_url, preview_actions={"a": "1/0/2"},
@@ -380,17 +382,20 @@ class CompanionTests(unittest.TestCase):
             "enabled": True, "operator_mode": "split", "program_variable": "$(custom:live)",
             "matches": {"a": {"program": ["true", "A"]}},
             "monitor_actions": {"a": "2/1/3"},
+            "controller_buttons": {"0": "17/4/1", "3": "bad", "129": "17/1/1"},
         })
         monitor = CompanionMonitor(config, client_factory=BrokenClient)
         monitor.poll_once()
         self.assertFalse(monitor.snapshot()["connected"])
         self.assertEqual(monitor.snapshot()["matched"]["program"], [])
         self.assertEqual(config.monitor_actions["a"], "2/1/3")
+        self.assertEqual(config.controller_buttons, {0: "17/4/1"})
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "profile.json"
             save_profile(ControllerProfile(companion=config), path)
             self.assertEqual(load_profile(path).companion.matches["a"]["program"], ["true", "A"])
             self.assertEqual(load_profile(path).companion.operator_mode, "split")
+            self.assertEqual(load_profile(path).companion.controller_buttons, {0: "17/4/1"})
 
     def test_one_bad_variable_keeps_other_tally(self):
         class PartialClient:
@@ -489,6 +494,14 @@ class IntegrationUiTests(unittest.TestCase):
         dialog._command_rows["a"]["preview_action"].setText("17/0/1")
         dialog._command_rows["a"]["program_cut_action"].setText("17/1/1")
         dialog._command_rows["a"]["program_transition_action"].setText("17/2/1")
+        dialog._add_controller_button_row()
+        dialog.receive_input(([], [False] * 8))
+        dialog.controller_button_table.cellWidget(0, 2).click()
+        pressed = [False] * 8
+        pressed[4] = True
+        dialog.receive_input(([], pressed))
+        self.assertEqual(dialog.controller_button_table.cellWidget(0, 0).value(), 5)
+        dialog.controller_button_table.cellWidget(0, 1).setText("17/4/1")
         dialog._save()
         self.assertEqual(dialog.config_result.operator_mode, "split")
         self.assertEqual(dialog.config_result.matches["a"]["program"], ["1", "Camera A"])
@@ -500,6 +513,7 @@ class IntegrationUiTests(unittest.TestCase):
         self.assertEqual(dialog.config_result.monitor_actions["a"], "2/0/4")
         self.assertEqual(dialog.config_result.program_cut_actions["a"], "17/1/1")
         self.assertEqual(dialog.config_result.program_transition_actions["a"], "17/2/1")
+        self.assertEqual(dialog.config_result.controller_buttons, {4: "17/4/1"})
         dialog.close()
 
     def test_trigger_switches_selected_camera_and_mode_button_persists(self):
@@ -563,6 +577,58 @@ class IntegrationUiTests(unittest.TestCase):
                 self.assertEqual(spy.calls[-1], (profile.cameras[0].id, "transition"))
                 self.assertEqual(load_profile(path).switch_mode, "transition")
             finally:
+                window.close()
+
+    def test_controller_button_triggers_companion_alongside_desk_action(self):
+        profile = demo_profile()
+        profile.cameras = profile.cameras[:1]
+        profile.mapping = JoystickMapping(stop_all_button=0)
+        profile.companion = CompanionConfig(
+            enabled=False, controller_buttons={0: "17/4/1", 2: "17/4/3"},
+        )
+        states = {profile.cameras[0].host: DemoCameraState(1)}
+        clients = lambda camera: DemoViscaClient(camera, states[camera.host])
+
+        class Joystick:
+            error = ""
+
+            def __init__(self):
+                self.reading = ([0.0, 0.0], [False] * 3)
+
+            def refresh(self):
+                return [JoystickDevice(0, "Test joystick", "test-guid", 2, 3)]
+
+            def poll(self, _index):
+                return self.reading
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "demo.json"
+            save_profile(profile, path)
+            joystick = Joystick()
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=clients),
+                preview_factory=lambda url, token: DemoPreviewWorker(url, token, states),
+                status_client_factory=clients,
+            )
+            presses = []
+            window.profile.companion.enabled = True
+            window.companion_monitor.press_button = presses.append
+            try:
+                window._poll()  # Baseline; held buttons on connect do not fire.
+                window.router.apply(Motion(2, 3, 8, 1))
+                joystick.reading = ([0.0, 0.0], [True, False, False])
+                window._poll()
+                self.assertEqual(presses, ["17/4/1"])
+                self.assertFalse(window.router.is_moving(profile.cameras[0].id))
+                window._poll()
+                self.assertEqual(len(presses), 1)
+                joystick.reading = ([0.0, 0.0], [False, False, False])
+                window._poll()
+                joystick.reading = ([0.0, 0.0], [False, False, True])
+                window._poll()
+                self.assertEqual(presses, ["17/4/1", "17/4/3"])
+            finally:
+                window.profile.companion.enabled = False
                 window.close()
 
 

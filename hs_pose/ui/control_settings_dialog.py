@@ -92,6 +92,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         self.profile = profile or ControllerProfile()
         self.mapping_result: JoystickMapping | None = None
         self.tracking_result: TrackingSettings | None = None
+        self.ai_startup_result: bool | None = None
         self.view_result: dict[str, bool] | None = None
         self.cameras_result: list[Camera] | None = None
         self.api_result: dict | None = None
@@ -196,7 +197,10 @@ class ControlSettingsDialog(QtWidgets.QDialog):
 
     def _show_page(self, index: int) -> None:
         if index == self._page_index("Companion"):
+            self._cancel_learn()
             self._sync_companion_cameras()
+        else:
+            self.companion_page.cancel_learn()
         self.stack.setCurrentIndex(index)
 
     def _sync_companion_cameras(self) -> None:
@@ -546,6 +550,9 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         form = QtWidgets.QFormLayout(group)
         self.use_face = QtWidgets.QCheckBox("Use face identity to reacquire a person")
         self.use_face.setChecked(settings.use_face)
+        self.load_ai_on_startup = QtWidgets.QCheckBox("Load AI 10 seconds after startup")
+        self.load_ai_on_startup.setChecked(self.profile.load_ai_on_startup)
+        self.load_ai_on_startup.setToolTip("Takes effect on the next launch. Manual AI control remains available.")
         self.use_zoom = QtWidgets.QCheckBox("Allow AI to control zoom")
         self.use_zoom.setChecked(settings.use_zoom)
         self.show_skeleton = QtWidgets.QCheckBox("Show pose skeleton on previews")
@@ -563,6 +570,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         sensitivity_row = QtWidgets.QHBoxLayout()
         sensitivity_row.addWidget(self.sensitivity, 1)
         sensitivity_row.addWidget(value)
+        form.addRow(self.load_ai_on_startup)
         form.addRow(self.use_face)
         form.addRow(self.use_zoom)
         form.addRow(self.show_skeleton)
@@ -592,6 +600,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         self.device_label.setText(f"Controller: {name}" if name else "No joystick selected")
 
     def receive_input(self, reading: tuple[list[float], list[bool]] | None) -> None:
+        self.companion_page.receive_input(reading)
         if reading is None:
             self._last_axes = None
             self._last_buttons = None
@@ -637,6 +646,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
         )
 
     def _cancel_learn(self) -> None:
+        self.companion_page.cancel_learn()
         if self._learn_target is not None:
             self._learn_buttons[self._learn_target].setText("Learn")
         self._learn_target = None
@@ -734,6 +744,7 @@ class ControlSettingsDialog(QtWidgets.QDialog):
             show_skeleton=self.show_skeleton.isChecked(),
             use_zoom=self.use_zoom.isChecked(),
         )
+        self.ai_startup_result = self.load_ai_on_startup.isChecked()
         self.view_result = {
             "show_controls": self.show_controls.isChecked(),
             "show_empty_cameras": self.show_empty_cameras.isChecked(),

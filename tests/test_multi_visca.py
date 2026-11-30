@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -767,19 +768,23 @@ class TestProfileAndUi(unittest.TestCase):
                 selected_camera_id="a",
                 mapping=JoystickMapping(zoom_axis=2, preview_glitch_button=7),
                 api_enabled=True, api_host="0.0.0.0", api_port=9000, api_token="test-token",
+                load_ai_on_startup=True,
             )
             save_profile(profile, path)
             loaded = load_profile(path)
             self.assertEqual(loaded.cameras, profile.cameras)
             self.assertEqual(loaded.mapping.zoom_axis, 2)
+            self.assertTrue(loaded.load_ai_on_startup)
             self.assertEqual(
                 (loaded.api_enabled, loaded.api_host, loaded.api_port, loaded.api_token),
                 (True, "0.0.0.0", 9000, "test-token"),
             )
             data = json.loads(path.read_text())
             data["cameras"].append({"id": "bad", "name": "Bad", "host": "not an IP"})
+            data.pop("load_ai_on_startup")
             path.write_text(json.dumps(data))
             self.assertEqual(len(load_profile(path).cameras), 1)
+            self.assertFalse(load_profile(path).load_ai_on_startup)
 
     def test_existing_farmstick_profile_receives_new_drive_bindings(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -978,6 +983,7 @@ class TestProfileAndUi(unittest.TestCase):
             dialog.anchor_mode.setCurrentIndex(dialog.anchor_mode.findData("head"))
             dialog.sensitivity.setValue(74)
             dialog.show_skeleton.setChecked(True)
+            dialog.load_ai_on_startup.setChecked(True)
             dialog.show_controls.setChecked(False)
             dialog._save()
             self.assertEqual(dialog.mapping_result.buttons_for("pan_right"), (2, 4, 6, 8, 10))
@@ -988,6 +994,7 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertEqual(dialog.tracking_result.anchor_mode, "head")
             self.assertEqual(dialog.tracking_result.sensitivity, 74)
             self.assertTrue(dialog.tracking_result.show_skeleton)
+            self.assertTrue(dialog.ai_startup_result)
             self.assertFalse(dialog.view_result["show_controls"])
         finally:
             dialog.close()
@@ -1100,6 +1107,7 @@ class TestProfileAndUi(unittest.TestCase):
                 dialog.home_preset.setValue(12)
                 dialog.preset_spins["A"].setValue(15)
                 dialog.preview_logging.setChecked(True)
+                dialog.load_ai_on_startup.setChecked(True)
                 dialog.companion_page._command_rows[profile.cameras[0].id][
                     "preview_action"
                 ].setText("17/1/1")
@@ -1109,12 +1117,14 @@ class TestProfileAndUi(unittest.TestCase):
                 self.assertEqual(window.profile.home_preset, 12)
                 self.assertTrue(window.log_button.isChecked())
                 self.assertTrue(window.profile.preview_logging_enabled)
+                self.assertTrue(window.profile.load_ai_on_startup)
                 self.assertEqual(window.profile.preset_number(profile.cameras[0].id, "A"), 15)
                 self.assertEqual(
                     window.profile.companion.preview_actions[profile.cameras[0].id],
                     "17/1/1",
                 )
                 self.assertEqual(load_profile(path).cameras[0].name, "Stage left")
+                self.assertTrue(load_profile(path).load_ai_on_startup)
             finally:
                 window.close()
 
@@ -1272,6 +1282,40 @@ class TestProfileAndUi(unittest.TestCase):
             finally:
                 window.close()
 
+    def test_ai_startup_waits_ten_seconds_and_manual_toggle_cancels_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(load_ai_on_startup=True), path)
+
+            class FixedModel:
+                def detect(self, _frame, _camera_id):
+                    return []
+
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(), tracking_model_factory=FixedModel,
+            )
+            try:
+                self.assertEqual(window.ai_startup_timer.interval(), 10_000)
+                self.assertTrue(window.ai_startup_timer.isActive())
+                self.assertFalse(window.tracking.snapshot()["enabled"])
+                window.ai_startup_timer.stop()
+                window._start_ai_after_delay()
+                self.assertTrue(window.tracking.snapshot()["enabled"])
+            finally:
+                window.close()
+
+            window = ViscaControlWindow(
+                path, FakeJoystick(), ViscaRouter(), tracking_model_factory=FixedModel,
+            )
+            try:
+                window.ai_action.setChecked(True)
+                window.ai_action.setChecked(False)
+                self.assertFalse(window._ai_startup_pending)
+                self.assertFalse(window.ai_startup_timer.isActive())
+                self.assertFalse(window.tracking.snapshot()["enabled"])
+            finally:
+                window.close()
+
     def test_window_switch_latches_motion_and_gentle_joystick_takes_over(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cameras.json"
@@ -1299,33 +1343,64 @@ class TestProfileAndUi(unittest.TestCase):
             window.camera_list.setCurrentRow(1)
             self.assertEqual(len(clients["a"].commands), a_commands)
             self.assertTrue(window.router.is_moving("a"))
-            window._poll()  # A stationary deflected stick leaves both cameras unchanged.
+            self.assertIn("CENTER JOYSTICK", window.notice_banner.text())
+            self.assertIn("PTZ PROTECTED", window._preview_tiles_by_camera["b"].selection_label.text())
+            window._poll()
             self.assertNotIn("b", clients)
             joystick.reading = ([0.9, 0.0], [False] * 8)
             window._poll()
+            self.assertNotIn("b", clients)
+            joystick.reading = ([0.0, 0.0], [False] * 8)
+            window._poll()
+            self.assertIsNone(window._stick_protection_reason)
+            self.assertNotIn("b", clients)  # Centering does not stop or move a camera.
             self.assertTrue(window.router.is_moving("a"))
-            self.assertIn(("pan_tilt", 7, 1, 2, 3), clients["b"].commands)
+            joystick.reading = ([0.9, 0.0], [False] * 8)
+            window._poll()
+            self.assertTrue(window.router.is_moving("a"))
+            self.assertTrue(any(command[0] == "pan_tilt" for command in clients["b"].commands))
             b_commands = len(clients["b"].commands)
             window.camera_list.setCurrentRow(0)
             self.assertEqual(len(clients["b"].commands), b_commands)
+            self.assertIsNotNone(window._stick_protection_reason)
             window._poll()
             self.assertEqual(len(clients["a"].commands), a_commands)
             joystick.reading = ([0.8, 0.0], [False] * 8)
             window._poll()
-            self.assertIn(("pan_tilt", 6, 1, 2, 3), clients["a"].commands[a_commands:])
+            self.assertEqual(len(clients["a"].commands), a_commands)
+            joystick.reading = ([0.0, 0.0], [False] * 8)
+            window._poll()
+            self.assertEqual(len(clients["a"].commands), a_commands)
+            joystick.reading = ([0.8, 0.0], [False] * 8)
+            window._poll()
+            self.assertTrue(any(command[0] == "pan_tilt" for command in clients["a"].commands[a_commands:]))
             self.assertTrue(window.router.is_moving("b"))
             window._refresh_motion_state()
             self.assertEqual(window._preview_tiles_by_camera["b"].motion_label.text(), "MOVING")
             window.camera_list.setCurrentRow(1)
             joystick.reading = ([0.2, 0.0], [False] * 8)
-            window._poll()  # This nudge takes over B and reduces its speed.
+            window._poll()  # Still protected until the stick is centered.
             self.assertTrue(window.router.is_moving("b"))
+            self.assertEqual(len(clients["b"].commands), b_commands)
+            joystick.reading = ([0.0, 0.0], [False] * 8)
+            window._poll()
+            self.assertTrue(window.router.is_moving("b"))
+            joystick.reading = ([0.2, 0.0], [False] * 8)
+            window._poll()
             window.camera_list.setCurrentRow(0)
             joystick.reading = ([0.0, 0.0], [False] * 8)
-            window._poll()  # Moving to neutral takes over A and stops it.
-            self.assertFalse(window.router.is_moving("a"))
+            window._poll()  # Centering only unlocks A.
+            self.assertTrue(window.router.is_moving("a"))
             self.assertTrue(window.router.is_moving("b"))
+            joystick.reading = ([0.1, 0.0], [False] * 8)
+            window._poll()  # A fresh gentle nudge takes over A and stops it.
+            self.assertFalse(window.router.is_moving("a"))
             window.camera_list.setCurrentRow(1)
+            joystick.reading = ([0.1, 0.0], [False] * 8)
+            window._poll()
+            self.assertTrue(window.router.is_moving("b"))
+            joystick.reading = ([0.0, 0.0], [False] * 8)
+            window._poll()
             joystick.reading = ([0.1, 0.0], [False] * 8)
             window._poll()  # A gentle nudge within the deadzone stops B.
             self.assertFalse(window.router.is_moving("b"))
@@ -1333,6 +1408,131 @@ class TestProfileAndUi(unittest.TestCase):
             self.assertFalse(window.router.is_moving("a"))
             self.assertFalse(window.router.is_moving("b"))
             window.close()
+
+    def test_ai_stick_protection_centers_then_allows_motion_and_clears_on_ai_off(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                cameras=[Camera("a", "A", "127.0.0.1")], selected_camera_id="a",
+            ), path)
+            joystick = FakeJoystick()
+            clients = {}
+
+            def factory(camera):
+                clients[camera.id] = FakeClient(camera)
+                return clients[camera.id]
+
+            class FixedModel:
+                def detect(self, _frame, _camera_id):
+                    return []
+
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=factory),
+                status_client_factory=factory, tracking_model_factory=FixedModel,
+            )
+            try:
+                window._poll()
+                joystick.reading = ([0.8, 0.0], [False] * 8)
+                window.ai_action.setChecked(True)
+                self.assertEqual(window._stick_protection_reason, "ai")
+                self.assertIn("CENTER JOYSTICK", window.notice_banner.text())
+                window._poll()
+                self.assertFalse(window.router.is_moving("a"))
+                joystick.reading = ([0.0, 0.0], [False] * 8)
+                window._poll()
+                self.assertIsNone(window._stick_protection_reason)
+                self.assertFalse(window.router.is_moving("a"))
+                joystick.reading = ([0.8, 0.0], [False] * 8)
+                window._poll()
+                self.assertTrue(window.router.is_moving("a"))
+
+                window._stop_now()
+                self.assertFalse(window.router.is_moving("a"))
+                window.ai_action.setChecked(False)
+                window.ai_action.setChecked(True)
+                self.assertEqual(window._stick_protection_reason, "ai")
+                window.ai_action.setChecked(False)
+                self.assertIsNone(window._stick_protection_reason)
+                window._poll()  # AI is off: the still-deflected stick can move immediately.
+                self.assertTrue(window.router.is_moving("a"))
+            finally:
+                window.close()
+
+    def test_shared_banner_prioritizes_hold_error_and_stick_protection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                cameras=[Camera("a", "A", "127.0.0.1")], selected_camera_id="a",
+            ), path)
+            window = ViscaControlWindow(path, FakeJoystick(), ViscaRouter())
+            try:
+                window.poll_timer.stop()
+                window.resize(1366, 768)
+                window.show()
+                window._stick_protection_reason = "camera"
+                window._update_notice_banner()
+                self.app.processEvents()
+                self.assertIn("CENTER JOYSTICK", window.notice_banner.text())
+                self.assertGreaterEqual(window.notice_banner.width(), 260)
+                window._set_preset_operation("save")
+                self.assertIn("CENTER JOYSTICK", window.notice_banner.text())
+                window._report_error("VISCA send failed: test")
+                self.assertEqual(window.notice_banner.text(), "VISCA send failed: test")
+                window._preset_hold_button = 0
+                window._preset_hold_slot = "A"
+                window._preset_hold_started = time.monotonic()
+                window._update_preset_prompt()
+                self.assertIn("HOLD", window.notice_banner.text())
+                window._preset_hold_button = None
+                window._update_preset_prompt()
+                self.assertEqual(window.notice_banner.text(), "VISCA send failed: test")
+                window._notice_until = time.monotonic() - 1
+                window._update_notice_banner()
+                self.assertIn("CENTER JOYSTICK", window.notice_banner.text())
+                window._clear_stick_protection()
+                self.assertIn("SAVE ARMED", window.notice_banner.text())
+                window._cancel_preset_operation()
+                self.assertTrue(window.notice_banner.isHidden())
+            finally:
+                window.close()
+
+    def test_ai_load_failure_releases_ai_stick_protection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "cameras.json"
+            save_profile(ControllerProfile(
+                cameras=[Camera("a", "A", "127.0.0.1")], selected_camera_id="a",
+            ), path)
+
+            release_model = threading.Event()
+
+            def broken_model():
+                release_model.wait(1)
+                raise RuntimeError("model unavailable")
+
+            joystick = FakeJoystick()
+            window = ViscaControlWindow(
+                path, joystick, ViscaRouter(client_factory=FakeClient),
+                tracking_model_factory=broken_model,
+            )
+            try:
+                window._poll()
+                joystick.reading = ([0.8, 0.0], [False] * 8)
+                window.ai_action.setChecked(True)
+                self.assertEqual(window._stick_protection_reason, "ai")
+                release_model.set()
+                deadline = time.monotonic() + 1
+                while (window.tracking.snapshot()["model_status"] != "error"
+                       and time.monotonic() < deadline):
+                    time.sleep(0.01)
+                window._update_integrations()
+                self.assertFalse(window.ai_action.isChecked())
+                self.assertIsNone(window._stick_protection_reason)
+                self.assertIn("model unavailable", window.notice_banner.text())
+                window._poll()
+                self.assertTrue(window.router.is_moving("a"))
+            finally:
+                release_model.set()
+                window.close()
 
     def test_joystick_stop_bindings_target_current_slots_and_all(self):
         with tempfile.TemporaryDirectory() as directory:

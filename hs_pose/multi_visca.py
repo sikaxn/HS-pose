@@ -341,6 +341,7 @@ class ControllerProfile:
     companion: CompanionConfig = field(default_factory=CompanionConfig)
     switch_mode: str = "cut"
     tracking: TrackingSettings = field(default_factory=TrackingSettings)
+    load_ai_on_startup: bool = False
     home_method: str = "visca_home"
     home_preset: int = 1
     preset_slots: dict[str, dict[str, int]] = field(default_factory=dict)
@@ -494,6 +495,7 @@ def load_profile(path: Path = PROFILE_PATH) -> ControllerProfile:
         companion=CompanionConfig.from_dict(data.get("companion", {})),
         switch_mode=data.get("switch_mode") if data.get("switch_mode") in ("cut", "transition") else "cut",
         tracking=TrackingSettings.from_dict(data.get("tracking", {})),
+        load_ai_on_startup=bool(data.get("load_ai_on_startup", False)),
         home_method=data.get("home_method") if data.get("home_method") in ("visca_home", "preset") else "visca_home",
         home_preset=speed("home_preset", 1, 1, MAX_VISCA_PRESET),
         preset_slots=preset_slots,
@@ -520,6 +522,7 @@ def save_profile(profile: ControllerProfile, path: Path = PROFILE_PATH) -> None:
         "companion": asdict(profile.companion),
         "switch_mode": profile.switch_mode,
         "tracking": asdict(profile.tracking),
+        "load_ai_on_startup": profile.load_ai_on_startup,
         "home_method": profile.home_method,
         "home_preset": profile.home_preset,
         "preset_slots": profile.preset_slots,

@@ -24,6 +24,9 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         self._camera_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         self._command_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
         self._flag_rows: dict[str, dict[str, QtWidgets.QLineEdit]] = {}
+        self._controller_learn_target: QtWidgets.QSpinBox | None = None
+        self._controller_learn_button: QtWidgets.QPushButton | None = None
+        self._last_controller_buttons: list[bool] | None = None
         layout = QtWidgets.QVBoxLayout(self)
 
         intro = QtWidgets.QLabel(
@@ -117,6 +120,39 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         tabs.addTab(commands, "Camera commands")
         self.commands_table = commands
 
+        controller_page = QtWidgets.QWidget()
+        controller_layout = QtWidgets.QVBoxLayout(controller_page)
+        controller_hint = QtWidgets.QLabel(
+            "Press any physical controller button to trigger a Companion button. "
+            "These mappings also work when that button has a camera desk action. "
+            "Controller buttons are numbered from 1."
+        )
+        controller_hint.setWordWrap(True)
+        controller_layout.addWidget(controller_hint)
+        self.controller_button_table = QtWidgets.QTableWidget(0, 3)
+        self.controller_button_table.setHorizontalHeaderLabels((
+            "Controller button", "Companion page/row/column", "Learn",
+        ))
+        self.controller_button_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeToContents)
+        self.controller_button_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.Stretch)
+        self.controller_button_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeToContents)
+        self.controller_button_table.verticalHeader().setVisible(False)
+        controller_layout.addWidget(self.controller_button_table, 1)
+        for index, location in sorted(config.controller_buttons.items()):
+            self._append_controller_button_row(index, location)
+        controller_actions = QtWidgets.QHBoxLayout()
+        add_mapping = QtWidgets.QPushButton("Add button mapping")
+        add_mapping.clicked.connect(self._add_controller_button_row)
+        remove_mapping = QtWidgets.QPushButton("Remove selected mapping")
+        remove_mapping.clicked.connect(self._remove_controller_button_row)
+        controller_actions.addWidget(add_mapping)
+        controller_actions.addWidget(remove_mapping)
+        controller_actions.addStretch()
+        controller_layout.addLayout(controller_actions)
+        self.controller_learn_status = QtWidgets.QLabel("Select Learn, then press a controller button.")
+        controller_layout.addWidget(self.controller_learn_status)
+        tabs.addTab(controller_page, "Controller buttons")
+
         flags = QtWidgets.QTableWidget(len(cameras), 7)
         flags.setHorizontalHeaderLabels((
             "Camera", "Program flag", "Live values", "Preview flag", "Live values",
@@ -162,6 +198,76 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         actions.accepted.connect(self._save)
         actions.rejected.connect(self.reject)
         layout.addWidget(actions)
+
+    def _append_controller_button_row(self, index: int, location: str) -> None:
+        row = self.controller_button_table.rowCount()
+        self.controller_button_table.insertRow(row)
+        button_number = QtWidgets.QSpinBox()
+        button_number.setRange(1, 128)
+        button_number.setValue(index + 1)
+        button_number.setToolTip("Physical controller button number, starting at 1")
+        target = QtWidgets.QLineEdit(location)
+        target.setPlaceholderText("17/1/1")
+        target.setToolTip("Companion page/row/column button location")
+        learn = QtWidgets.QPushButton("Learn")
+        learn.clicked.connect(
+            lambda _checked=False, spin=button_number, trigger=learn:
+            self._learn_controller_button(spin, trigger)
+        )
+        self.controller_button_table.setCellWidget(row, 0, button_number)
+        self.controller_button_table.setCellWidget(row, 1, target)
+        self.controller_button_table.setCellWidget(row, 2, learn)
+
+    def _add_controller_button_row(self) -> None:
+        if self.controller_button_table.rowCount() >= 128:
+            return
+        used = {
+            self.controller_button_table.cellWidget(row, 0).value()
+            for row in range(self.controller_button_table.rowCount())
+        }
+        number = next(number for number in range(1, 129) if number not in used)
+        self._append_controller_button_row(number - 1, "")
+        self.controller_button_table.selectRow(self.controller_button_table.rowCount() - 1)
+
+    def _remove_controller_button_row(self) -> None:
+        row = self.controller_button_table.currentRow()
+        if row < 0:
+            return
+        if self.controller_button_table.cellWidget(row, 0) is self._controller_learn_target:
+            self.cancel_learn()
+        self.controller_button_table.removeRow(row)
+
+    def _learn_controller_button(self, spin: QtWidgets.QSpinBox, trigger: QtWidgets.QPushButton) -> None:
+        if self._controller_learn_target is spin:
+            self.cancel_learn()
+            return
+        self.cancel_learn()
+        self._controller_learn_target = spin
+        self._controller_learn_button = trigger
+        trigger.setText("Cancel")
+        self.controller_learn_status.setText("Release the button, then press it to assign this row.")
+
+    def cancel_learn(self) -> None:
+        if self._controller_learn_button is not None:
+            self._controller_learn_button.setText("Learn")
+        self._controller_learn_target = None
+        self._controller_learn_button = None
+
+    def receive_input(self, reading: tuple[list[float], list[bool]] | None) -> None:
+        if reading is None:
+            self._last_controller_buttons = None
+            return
+        buttons = reading[1]
+        previous = self._last_controller_buttons
+        self._last_controller_buttons = list(buttons)
+        if self._controller_learn_target is None or previous is None:
+            return
+        for index, down in enumerate(buttons[:128]):
+            if down and (index >= len(previous) or not previous[index]):
+                self._controller_learn_target.setValue(index + 1)
+                self.controller_learn_status.setText(f"Assigned controller button {index + 1}.")
+                self.cancel_learn()
+                return
 
     def sync_cameras(self, cameras: list[tuple[str, str]]) -> None:
         """Reflect camera edits made elsewhere in Options without losing field edits."""
@@ -266,6 +372,7 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
         program_cut_actions = {}
         program_transition_actions = {}
         monitor_actions = {}
+        controller_buttons = {}
         for camera_id, edits in self._camera_rows.items():
             matches[camera_id] = {
                 group: [value.strip() for value in edits[group].text().split(",") if value.strip()]
@@ -300,6 +407,22 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
                         value.strip() for value in edits[f"{group}_values"].text().split(",")
                         if value.strip()
                     ]
+        for row in range(self.controller_button_table.rowCount()):
+            index = self.controller_button_table.cellWidget(row, 0).value() - 1
+            location = self.controller_button_table.cellWidget(row, 1).text().strip()
+            if not ACTION_PATTERN.fullmatch(location):
+                QtWidgets.QMessageBox.warning(
+                    self, "Invalid button location", "Use page/row/column, such as 17/1/1."
+                )
+                self.controller_button_table.setCurrentCell(row, 1)
+                return
+            if index in controller_buttons:
+                QtWidgets.QMessageBox.warning(
+                    self, "Duplicate controller button", "Map each physical button only once."
+                )
+                self.controller_button_table.setCurrentCell(row, 0)
+                return
+            controller_buttons[index] = location
         self.config_result = CompanionConfig(
             enabled=self.enabled.isChecked(), base_url=url,
             poll_interval_ms=self.interval.value(), operator_mode=self.mode.currentData(),
@@ -309,6 +432,6 @@ class CompanionSettingsDialog(QtWidgets.QDialog):
             individual_values=individual_values,
             preview_actions=preview_actions, program_cut_actions=program_cut_actions,
             program_transition_actions=program_transition_actions,
-            monitor_actions=monitor_actions,
+            monitor_actions=monitor_actions, controller_buttons=controller_buttons,
         )
         self.accept()

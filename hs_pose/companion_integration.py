@@ -40,6 +40,7 @@ class CompanionConfig:
     program_cut_actions: dict[str, str] = field(default_factory=dict)
     program_transition_actions: dict[str, str] = field(default_factory=dict)
     monitor_actions: dict[str, str] = field(default_factory=dict)
+    controller_buttons: dict[int, str] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, data: dict) -> CompanionConfig:
@@ -75,6 +76,17 @@ class CompanionConfig:
                 str(camera_id): str(location)
                 for camera_id, location in raw.items() if ACTION_PATTERN.fullmatch(str(location))
             }
+        controller_buttons = {}
+        raw_buttons = data.get("controller_buttons", {})
+        if isinstance(raw_buttons, dict):
+            for raw_index, raw_location in raw_buttons.items():
+                try:
+                    index = int(raw_index)
+                except (TypeError, ValueError):
+                    continue
+                location = str(raw_location).strip()
+                if 0 <= index < 128 and ACTION_PATTERN.fullmatch(location):
+                    controller_buttons[index] = location
         raw_individual = data.get("individual_variables", {})
         individual = {}
         if isinstance(raw_individual, dict):
@@ -122,6 +134,7 @@ class CompanionConfig:
             program_cut_actions=actions("program_cut_actions"),
             program_transition_actions=actions("program_transition_actions"),
             monitor_actions=actions("monitor_actions"),
+            controller_buttons=controller_buttons,
         )
 
 
@@ -308,12 +321,25 @@ class CompanionMonitor:
         """Queue the camera's explicit Companion preview button."""
         return self._queue_required(camera_id, "preview", self.config.preview_actions)
 
+    def press_button(self, location: str) -> str:
+        """Queue a physical controller's mapped Companion button press."""
+        if not self.config.enabled:
+            raise ValueError("Enable Companion integration before using controller mappings.")
+        if not ACTION_PATTERN.fullmatch(location):
+            raise ValueError("Companion action must be page/row/column.")
+        self._enqueue_action(location)
+        return location
+
     def _queue_required(self, camera_id: str, action: str, locations: dict[str, str]) -> str:
         if not self.config.enabled:
             raise ValueError("Enable Companion integration before switching cameras.")
         location = locations.get(camera_id)
         if not location:
             raise ValueError(f"Set the Companion {action} button for this camera.")
+        self._enqueue_action(location)
+        return location
+
+    def _enqueue_action(self, location: str) -> None:
         try:
             self._actions.put_nowait(location)
         except queue.Full as exc:
@@ -321,7 +347,6 @@ class CompanionMonitor:
                 self._action_error = "Companion action queue is full."
                 self._error = self._action_error
             raise RuntimeError(self._action_error) from exc
-        return location
 
     def snapshot(self) -> dict:
         with self._lock:
