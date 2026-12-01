@@ -1,5 +1,9 @@
 import threading
 
+from hs_pose.gstreamer_runtime import configure_frozen_gstreamer
+
+configure_frozen_gstreamer()
+
 import gi
 import numpy as np
 

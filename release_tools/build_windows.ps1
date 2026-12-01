@@ -36,6 +36,9 @@ try {
         }
     }
 
+    & $python release_tools\check_bundle.py $release
+    if ($LASTEXITCODE -ne 0) { throw 'Bundled GStreamer check failed' }
+
     & $python release_tools\prepare_release.py $release
     if ($LASTEXITCODE -ne 0) { throw 'Release preparation failed' }
 

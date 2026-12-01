@@ -42,10 +42,11 @@ def main() -> None:
         "Live settings and preview diagnostics are saved in %LOCALAPPDATA%\\HS-Pose.\n"
         "Use the camera settings and Companion settings in the app to adjust this PC.\n"
         "The AI pose model loads only when you enable AI tracking.\n"
-        "This package includes CUDA PyTorch for NVIDIA inference. The preview uses\n"
-        "Windows D3D11 until AI is enabled. It then tries GStreamer hardware\n"
-        "decoding and falls back to CPU if GStreamer is unavailable.\n"
-        "This package recipe has not yet been verified with GStreamer.\n"
+        "This package includes CUDA PyTorch for NVIDIA inference and its own\n"
+        "GStreamer runtime, plugins, and Python bindings for video preview.\n"
+        "No GStreamer installation or environment-variable setup is needed on this PC.\n"
+        "Preview tries NVIDIA and Direct3D 11 decoders, then GStreamer CPU decoding.\n"
+        "For a runtime check, run HS-Pose.exe --check-gstreamer result.json.\n"
         "For a demo without cameras, run HS-Pose.exe --demo.\n",
         encoding="utf-8",
     )

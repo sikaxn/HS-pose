@@ -14,7 +14,13 @@ from hs_pose.ui.visca_control_window import ViscaControlWindow
 def main() -> int:
     parser = argparse.ArgumentParser(description="HS-pose camera control")
     parser.add_argument("--demo", action="store_true", help="Use four simulated cameras; no camera network traffic")
+    parser.add_argument("--check-gstreamer", type=Path, metavar="JSON_PATH",
+                        help="Write a packaged GStreamer runtime check and exit")
     args = parser.parse_args()
+    if args.check_gstreamer:
+        from hs_pose.gstreamer_runtime import check_gstreamer
+
+        return check_gstreamer(args.check_gstreamer)
     app = QtWidgets.QApplication([sys.argv[0]])
     if not args.demo:
         window = ViscaControlWindow()
